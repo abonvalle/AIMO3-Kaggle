@@ -1,0 +1,169 @@
+"""
+Voting utilities for AIMO Competition Solution.
+Implements majority voting and weighted voting for self-consistency.
+"""
+
+from collections import Counter, defaultdict
+from typing import Optional
+
+from src.config import DEFAULT_ANSWER
+from src.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def majority_vote(answers: list[Optional[int]], default: int = DEFAULT_ANSWER) -> int:
+    """
+    Return the most common answer from multiple attempts.
+    
+    Args:
+        answers: List of integer answers (may contain None)
+        default: Default answer if no valid votes
+        
+    Returns:
+        The most common answer, or default if no valid answers
+    """
+    valid = [a for a in answers if a is not None]
+    
+    if not valid:
+        logger.warning("No valid answers for majority vote, using default")
+        return default
+    
+    counter = Counter(valid)
+    winner, count = counter.most_common(1)[0]
+    
+    total = len(valid)
+    logger.info(f"Majority vote: {winner} ({count}/{total} votes)")
+    
+    # Log vote distribution if there's disagreement
+    if len(counter) > 1:
+        logger.info(f"Vote distribution: {dict(counter)}")
+    
+    return winner
+
+
+def weighted_majority_vote(
+    answers: list[Optional[int]],
+    metadata_list: list[dict],
+    default: int = DEFAULT_ANSWER
+) -> int:
+    """
+    Weighted voting based on solution confidence indicators.
+    
+    Weights are assigned based on:
+    - Code execution success (+0.5)
+    - Code and text answer agreement (+0.3)
+    - Greedy decoding (first attempt) (+0.2)
+    - Boxed answer found (+0.2)
+    
+    Args:
+        answers: List of integer answers (may contain None)
+        metadata_list: List of metadata dictionaries with keys:
+            - code_answer: Answer from code execution (if any)
+            - text_answer: Answer from text extraction
+            - code_success: Whether code executed successfully
+            - has_boxed: Whether answer was in \\boxed{}
+            - attempt_num: Attempt number (1 = greedy)
+            - code_text_agree: Whether code and text answers matched
+        default: Default answer if no valid votes
+        
+    Returns:
+        The answer with highest weighted score
+    """
+    scores = defaultdict(float)
+    vote_details = defaultdict(list)
+    
+    for answer, metadata in zip(answers, metadata_list):
+        if answer is None:
+            continue
+        
+        # Base weight
+        weight = 1.0
+        reasons = ["base"]
+        
+        # Boost if code executed successfully
+        if metadata.get("code_success"):
+            weight += 0.5
+            reasons.append("code_success")
+        
+        # Boost if code and text answers agree
+        if metadata.get("code_text_agree"):
+            weight += 0.3
+            reasons.append("code_text_agree")
+        
+        # Boost for greedy decoding (more deterministic)
+        if metadata.get("attempt_num") == 1:
+            weight += 0.2
+            reasons.append("greedy")
+        
+        # Boost if answer was in boxed format (explicit answer)
+        if metadata.get("has_boxed"):
+            weight += 0.2
+            reasons.append("boxed")
+        
+        scores[answer] += weight
+        vote_details[answer].append({
+            "weight": weight,
+            "reasons": reasons,
+            "attempt": metadata.get("attempt_num")
+        })
+    
+    if not scores:
+        logger.warning("No valid answers for weighted vote, using default")
+        return default
+    
+    # Get winner
+    winner = max(scores, key=scores.get)
+    winner_score = scores[winner]
+    
+    # Log results
+    logger.info(f"Weighted vote: {winner} (score: {winner_score:.2f})")
+    
+    if len(scores) > 1:
+        sorted_scores = sorted(scores.items(), key=lambda x: -x[1])
+        logger.info(f"Weighted scores: {dict(sorted_scores)}")
+        
+        # Log confidence based on score margin
+        if len(sorted_scores) >= 2:
+            margin = sorted_scores[0][1] - sorted_scores[1][1]
+            if margin >= 1.0:
+                logger.info("High confidence (large margin)")
+            elif margin >= 0.5:
+                logger.info("Medium confidence")
+            else:
+                logger.info("Low confidence (close scores)")
+    
+    return winner
+
+
+def compute_attempt_metadata(
+    answer: Optional[int],
+    code_answer: Optional[int],
+    text_answer: Optional[int],
+    code_success: bool,
+    has_boxed: bool,
+    attempt_num: int
+) -> dict:
+    """
+    Compute metadata for a single attempt for use in weighted voting.
+    
+    Args:
+        answer: Final answer for this attempt
+        code_answer: Answer from code execution
+        text_answer: Answer from text extraction
+        code_success: Whether code executed successfully
+        has_boxed: Whether answer was in \\boxed{}
+        attempt_num: Attempt number
+        
+    Returns:
+        Dictionary with attempt metadata
+    """
+    return {
+        "answer": answer,
+        "code_answer": code_answer,
+        "text_answer": text_answer,
+        "code_success": code_success,
+        "has_boxed": has_boxed,
+        "attempt_num": attempt_num,
+    }
+

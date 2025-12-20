@@ -1,0 +1,523 @@
+"""
+Core problem solver for AIMO Competition Solution.
+Supports both GGUF (llama-cpp-python) and Transformers backends.
+Includes problem classification, weighted voting, iterative refinement, and caching.
+"""
+
+from threading import Thread
+from typing import Optional, Tuple
+
+from src.config import (
+    MAX_NEW_TOKENS, DEFAULT_ANSWER, NUM_ATTEMPTS, TEMPERATURE, ENABLE_CODE_EXECUTION,
+    ENABLE_ITERATIVE_REFINEMENT, REFINEMENT_THRESHOLD, MAX_REFINEMENT_ATTEMPTS,
+    ENABLE_TEMPERATURE_SCHEDULING, TEMPERATURE_SCHEDULE,
+    ENABLE_VERIFICATION, VERIFICATION_CONFIDENCE_THRESHOLD, VERIFICATION_AGREEMENT_THRESHOLD,
+    ENABLE_COT_VERIFICATION, COT_VERIFICATION_TEMPERATURE
+)
+from src.model import get_model_and_tokenizer, is_gguf_backend, generate_gguf
+from src.answer import extract_answer, extract_boxed_answer
+from src.voting import majority_vote, weighted_majority_vote
+from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification
+from src.code_executor import execute_and_extract
+from src.validation import validate_and_fix_answer, check_answer_agreement
+from src.classification import get_classification_info
+from src.logger import get_logger
+
+logger = get_logger(__name__)
+
+# -----------------------------------------------------------------------------
+# Model Caching
+# -----------------------------------------------------------------------------
+_cached_model = None
+_cached_tokenizer = None
+_model_loaded = False
+
+
+def get_cached_model_and_tokenizer():
+    """
+    Get cached model and tokenizer, loading only once.
+    This provides explicit caching control beyond model.py's lazy loading.
+    
+    Returns:
+        Tuple of (model, tokenizer)
+    """
+    global _cached_model, _cached_tokenizer, _model_loaded
+    
+    if not _model_loaded:
+        logger.info("Loading model and tokenizer (will be cached)...")
+        _cached_model, _cached_tokenizer = get_model_and_tokenizer()
+        _model_loaded = True
+        logger.info("Model cached successfully")
+    else:
+        logger.debug("Using cached model and tokenizer")
+    
+    return _cached_model, _cached_tokenizer
+
+
+def clear_model_cache():
+    """
+    Clear the cached model and tokenizer to free memory.
+    """
+    global _cached_model, _cached_tokenizer, _model_loaded
+    _cached_model = None
+    _cached_tokenizer = None
+    _model_loaded = False
+    logger.info("Model cache cleared")
+
+
+def get_temperature_for_attempt(attempt_num: int) -> float:
+    """
+    Get the temperature to use for a given attempt number.
+    Uses temperature scheduling if enabled, otherwise uses static temperature.
+    
+    Args:
+        attempt_num: 1-indexed attempt number
+        
+    Returns:
+        Temperature value for this attempt
+    """
+    if not ENABLE_TEMPERATURE_SCHEDULING:
+        # Fall back to original behavior: greedy for first, TEMPERATURE for rest
+        return 0.0 if attempt_num == 1 else TEMPERATURE
+    
+    # Use schedule (0-indexed)
+    idx = attempt_num - 1
+    if idx < len(TEMPERATURE_SCHEDULE):
+        return TEMPERATURE_SCHEDULE[idx]
+    else:
+        # If we have more attempts than schedule entries, use the last value
+        return TEMPERATURE_SCHEDULE[-1] if TEMPERATURE_SCHEDULE else TEMPERATURE
+
+
+def _solve_single_attempt_gguf(
+    problem_latex: str,
+    model,
+    tokenizer,
+    attempt_num: int = 1,
+    use_sampling: bool = True,
+    hints: str = "",
+    custom_prompt: str = None,
+    temperature_override: float = None,
+    problem_type: str = "general"
+) -> Tuple[Optional[int], dict]:
+    """
+    Single solution attempt using GGUF backend.
+    
+    Returns:
+        Tuple of (answer, metadata_dict)
+    """
+    # Use custom prompt if provided (e.g., for refinement), otherwise build standard prompt
+    prompt = custom_prompt if custom_prompt else build_prompt_tir(problem_latex, hints=hints, problem_type=problem_type)
+    
+    # Determine temperature: override > scheduling > default behavior
+    if temperature_override is not None:
+        temperature = temperature_override
+    elif use_sampling:
+        temperature = get_temperature_for_attempt(attempt_num)
+    else:
+        temperature = 0.0
+    
+    metadata = {
+        "attempt_num": attempt_num,
+        "code_answer": None,
+        "text_answer": None,
+        "code_success": False,
+        "has_boxed": False,
+        "is_greedy": temperature == 0.0,
+        "code_text_agree": False,
+        "is_refinement": custom_prompt is not None,
+        "temperature": temperature,
+    }
+    
+    try:
+        logger.debug(f"Attempt {attempt_num}: Generating with temperature={temperature}")
+        
+        generated_text = generate_gguf(
+            model,
+            prompt,
+            max_tokens=MAX_NEW_TOKENS,
+            temperature=temperature,
+        )
+        
+        logger.debug(f"Attempt {attempt_num}: Generation complete, {len(generated_text)} chars")
+        
+        # Try code execution first if enabled
+        code_answer = None
+        if ENABLE_CODE_EXECUTION:
+            code_answer = execute_and_extract(generated_text)
+            if code_answer is not None:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+        
+        # Extract boxed answer first (more reliable)
+        boxed_answer = extract_boxed_answer(generated_text)
+        if boxed_answer is not None:
+            metadata["has_boxed"] = True
+        
+        # Extract answer from text (boxed or last number)
+        text_answer = extract_answer(generated_text)
+        metadata["text_answer"] = text_answer
+        
+        # Check if code and text answers agree
+        if code_answer is not None and text_answer is not None:
+            metadata["code_text_agree"] = (code_answer == text_answer)
+            if metadata["code_text_agree"]:
+                logger.debug(f"Attempt {attempt_num}: Code and text answers match: {code_answer}")
+            else:
+                logger.debug(f"Attempt {attempt_num}: Code={code_answer}, Text={text_answer}, using code")
+        
+        # Prefer code answer if available, otherwise use text answer
+        final_answer = code_answer if code_answer is not None else text_answer
+        return final_answer, metadata
+        
+    except Exception as e:
+        logger.error(f"Attempt {attempt_num}: Error - {e}")
+        return None, metadata
+
+
+def _solve_single_attempt_transformers(
+    problem_latex: str,
+    model,
+    tokenizer,
+    attempt_num: int = 1,
+    use_sampling: bool = True,
+    hints: str = "",
+    custom_prompt: str = None,
+    temperature_override: float = None,
+    problem_type: str = "general"
+) -> Tuple[Optional[int], dict]:
+    """
+    Single solution attempt using Transformers backend.
+    
+    Returns:
+        Tuple of (answer, metadata_dict)
+    """
+    from transformers import TextIteratorStreamer
+    
+    # Use custom prompt if provided (e.g., for refinement), otherwise build standard prompt
+    prompt = custom_prompt if custom_prompt else build_prompt_tir(problem_latex, hints=hints, problem_type=problem_type)
+    
+    # Determine temperature: override > scheduling > default behavior
+    if temperature_override is not None:
+        temperature = temperature_override
+    elif use_sampling:
+        temperature = get_temperature_for_attempt(attempt_num)
+    else:
+        temperature = 0.0
+    
+    metadata = {
+        "attempt_num": attempt_num,
+        "code_answer": None,
+        "text_answer": None,
+        "code_success": False,
+        "has_boxed": False,
+        "is_greedy": temperature == 0.0,
+        "code_text_agree": False,
+        "is_refinement": custom_prompt is not None,
+        "temperature": temperature,
+    }
+    
+    try:
+        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+        logger.debug(f"Attempt {attempt_num}: Input tokenized, {inputs['input_ids'].shape[1]} tokens")
+        
+        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        
+        generation_kwargs = dict(
+            **inputs,
+            max_new_tokens=MAX_NEW_TOKENS,
+            do_sample=temperature > 0,
+            temperature=temperature if temperature > 0 else 1.0,
+            pad_token_id=tokenizer.eos_token_id,
+            streamer=streamer
+        )
+        
+        # Run generation in a separate thread so we can stream output
+        thread = Thread(target=model.generate, kwargs=generation_kwargs)
+        thread.start()
+        
+        generated_text = ""
+        token_count = 0
+        for new_text in streamer:
+            generated_text += new_text
+            token_count += 1
+            if token_count % 100 == 0:
+                logger.debug(f"Attempt {attempt_num}: Generated {token_count} tokens...")
+        
+        thread.join()
+        logger.debug(f"Attempt {attempt_num}: Generation complete, {token_count} tokens")
+        
+        # Try code execution first if enabled
+        code_answer = None
+        if ENABLE_CODE_EXECUTION:
+            code_answer = execute_and_extract(generated_text)
+            if code_answer is not None:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+        
+        # Extract boxed answer first (more reliable)
+        boxed_answer = extract_boxed_answer(generated_text)
+        if boxed_answer is not None:
+            metadata["has_boxed"] = True
+        
+        # Extract answer from text (boxed or last number)
+        text_answer = extract_answer(generated_text)
+        metadata["text_answer"] = text_answer
+        
+        # Check if code and text answers agree
+        if code_answer is not None and text_answer is not None:
+            metadata["code_text_agree"] = (code_answer == text_answer)
+            if metadata["code_text_agree"]:
+                logger.debug(f"Attempt {attempt_num}: Code and text answers match: {code_answer}")
+            else:
+                logger.debug(f"Attempt {attempt_num}: Code={code_answer}, Text={text_answer}, using code")
+        
+        # Prefer code answer if available, otherwise use text answer
+        final_answer = code_answer if code_answer is not None else text_answer
+        return final_answer, metadata
+        
+    except Exception as e:
+        logger.error(f"Attempt {attempt_num}: Error - {e}")
+        return None, metadata
+
+
+def solve_single_attempt(
+    problem_latex: str,
+    model,
+    tokenizer,
+    attempt_num: int = 1,
+    use_sampling: bool = True,
+    hints: str = "",
+    custom_prompt: str = None,
+    temperature_override: float = None,
+    problem_type: str = "general"
+) -> Tuple[Optional[int], dict]:
+    """
+    Single solution attempt with optional code execution.
+    Automatically selects the right backend.
+    
+    Args:
+        problem_latex: Problem statement in LaTeX format
+        model: The loaded model
+        tokenizer: The loaded tokenizer
+        attempt_num: Current attempt number (for logging)
+        use_sampling: Whether to use temperature sampling
+        hints: Optional hints from problem classification
+        custom_prompt: Optional custom prompt (e.g., for refinement)
+        temperature_override: Optional explicit temperature (overrides scheduling)
+        problem_type: Problem classification for few-shot example selection
+        
+    Returns:
+        Tuple of (integer answer or None, metadata dict)
+    """
+    if is_gguf_backend():
+        return _solve_single_attempt_gguf(
+            problem_latex, model, tokenizer, attempt_num, use_sampling, hints, custom_prompt, temperature_override, problem_type
+        )
+    else:
+        return _solve_single_attempt_transformers(
+            problem_latex, model, tokenizer, attempt_num, use_sampling, hints, custom_prompt, temperature_override, problem_type
+        )
+
+
+def solve_math_problem(problem_latex: str) -> int:
+    """
+    Solve a mathematical problem using the LLM with classification, weighted voting,
+    iterative refinement, and model caching.
+    
+    Args:
+        problem_latex: Problem statement in LaTeX format
+        
+    Returns:
+        Integer answer to the problem
+    """
+    from src.prompt import build_prompt_refinement
+    
+    # Use cached model for efficiency
+    model, tokenizer = get_cached_model_and_tokenizer()
+    
+    # Classify the problem to get specialized hints
+    classification_info = get_classification_info(problem_latex)
+    problem_type = classification_info["type"]
+    hints = classification_info["hints"]
+    difficulty = classification_info["difficulty"]
+    
+    logger.info(f"Problem classified as: {problem_type} (difficulty: {difficulty})")
+    if hints:
+        logger.debug(f"Using hints: {hints[:100]}...")
+    
+    answers = []
+    all_metadata = []
+    
+    # Phase 1: Initial attempts with temperature scheduling
+    for i in range(NUM_ATTEMPTS):
+        temp = get_temperature_for_attempt(i + 1)
+        logger.info(f"Attempt {i + 1}/{NUM_ATTEMPTS} (temperature={temp})")
+        
+        # Temperature scheduling handles greedy vs sampling automatically
+        use_sampling = temp > 0
+        
+        answer, metadata = solve_single_attempt(
+            problem_latex,
+            model,
+            tokenizer,
+            attempt_num=i + 1,
+            use_sampling=use_sampling,
+            hints=hints,
+            problem_type=problem_type
+        )
+        
+        # Store metadata for weighted voting
+        all_metadata.append(metadata)
+        
+        # Validate and fix each answer before adding to list
+        if answer is not None:
+            answer = validate_and_fix_answer(answer, problem_latex, fallback=DEFAULT_ANSWER)
+        
+        answers.append(answer)
+        logger.info(f"Attempt {i + 1} answer: {answer} (code_success={metadata['code_success']}, has_boxed={metadata['has_boxed']})")
+    
+    # Check agreement between attempts
+    agreement_info = check_answer_agreement(answers)
+    logger.info(f"Answer agreement: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
+    if agreement_info['unique_answers'] > 1:
+        logger.info(f"Answer distribution: {agreement_info['distribution']}")
+    
+    # Phase 2: Iterative refinement if agreement is low
+    if (ENABLE_ITERATIVE_REFINEMENT and 
+        agreement_info['agreement'] < REFINEMENT_THRESHOLD and
+        agreement_info['unique_answers'] > 1):
+        
+        logger.info(f"Low agreement ({agreement_info['agreement']:.0%}) - initiating iterative refinement")
+        
+        for refine_i in range(MAX_REFINEMENT_ATTEMPTS):
+            refine_num = NUM_ATTEMPTS + refine_i + 1
+            logger.info(f"Refinement attempt {refine_i + 1}/{MAX_REFINEMENT_ATTEMPTS}")
+            
+            # Build refinement prompt with info about disagreement
+            valid_answers = [a for a in answers if a is not None]
+            refinement_prompt = build_prompt_refinement(
+                problem_latex,
+                valid_answers,
+                agreement_info['distribution'],
+                hints=hints
+            )
+            
+            # Run refinement attempt with custom prompt
+            answer, metadata = solve_single_attempt(
+                problem_latex,
+                model,
+                tokenizer,
+                attempt_num=refine_num,
+                use_sampling=True,  # Use sampling for diversity
+                hints=hints,
+                custom_prompt=refinement_prompt
+            )
+            
+            # Mark as refinement attempt and give it bonus weight
+            metadata["is_refinement"] = True
+            all_metadata.append(metadata)
+            
+            if answer is not None:
+                answer = validate_and_fix_answer(answer, problem_latex, fallback=DEFAULT_ANSWER)
+            
+            answers.append(answer)
+            logger.info(f"Refinement {refine_i + 1} answer: {answer} (code_success={metadata['code_success']})")
+            
+            # Re-check agreement
+            new_agreement_info = check_answer_agreement(answers)
+            if new_agreement_info['agreement'] >= REFINEMENT_THRESHOLD:
+                logger.info(f"Agreement improved to {new_agreement_info['agreement']:.0%} - stopping refinement")
+                agreement_info = new_agreement_info
+                break
+            agreement_info = new_agreement_info
+    
+    # Use weighted voting with metadata for better accuracy
+    weighted_answer = weighted_majority_vote(answers, all_metadata)
+    simple_answer = majority_vote(answers)
+    
+    if weighted_answer != simple_answer:
+        logger.info(f"Weighted vote ({weighted_answer}) differs from simple majority ({simple_answer})")
+    
+    # Prefer weighted vote
+    final_answer = weighted_answer
+    
+    # Phase 3: Verification pass if confidence is low
+    if ENABLE_VERIFICATION:
+        # Calculate confidence metrics
+        valid_answers = [a for a in answers if a is not None]
+        if valid_answers:
+            # Check if we should verify based on agreement
+            should_verify = agreement_info['agreement'] < VERIFICATION_AGREEMENT_THRESHOLD
+            
+            # Also verify if confidence indicator from metadata is low
+            # (e.g., no code success, no boxed answers)
+            code_successes = sum(1 for m in all_metadata if m.get('code_success'))
+            boxed_count = sum(1 for m in all_metadata if m.get('has_boxed'))
+            confidence_score = (code_successes + boxed_count) / (2 * len(all_metadata)) if all_metadata else 0
+            
+            if confidence_score < VERIFICATION_CONFIDENCE_THRESHOLD:
+                should_verify = True
+                logger.info(f"Low confidence score ({confidence_score:.2f}) - triggering verification")
+            
+            if should_verify:
+                logger.info(f"Running verification pass for answer: {final_answer}")
+                
+                # Use Chain-of-Thought verification if enabled (more thorough)
+                if ENABLE_COT_VERIFICATION:
+                    logger.info("Using Chain-of-Thought verification")
+                    verification_prompt = build_prompt_cot_verification(
+                        problem_latex,
+                        final_answer,
+                        problem_type=problem_type
+                    )
+                    verify_temperature = COT_VERIFICATION_TEMPERATURE
+                else:
+                    verification_prompt = build_prompt_verification(
+                        problem_latex,
+                        final_answer,
+                        hints=hints
+                    )
+                    verify_temperature = 0.3
+                
+                # Run verification with low temperature for more deterministic check
+                verified_answer, verify_metadata = solve_single_attempt(
+                    problem_latex,
+                    model,
+                    tokenizer,
+                    attempt_num=len(answers) + 1,
+                    use_sampling=True,
+                    hints=hints,
+                    custom_prompt=verification_prompt,
+                    temperature_override=verify_temperature,
+                    problem_type=problem_type
+                )
+                
+                verify_metadata["is_verification"] = True
+                
+                if verified_answer is not None:
+                    verified_answer = validate_and_fix_answer(verified_answer, problem_latex, fallback=final_answer)
+                    
+                    if verified_answer == final_answer:
+                        logger.info(f"Verification CONFIRMED answer: {final_answer}")
+                    else:
+                        # Verification suggests different answer - decide whether to trust it
+                        # Only change if verification had high confidence indicators
+                        if verify_metadata.get('code_success') or verify_metadata.get('has_boxed'):
+                            logger.info(f"Verification CHANGED answer: {final_answer} -> {verified_answer}")
+                            final_answer = verified_answer
+                        else:
+                            logger.info(f"Verification suggested {verified_answer} but keeping original {final_answer} (low verification confidence)")
+                else:
+                    logger.info(f"Verification returned no answer, keeping: {final_answer}")
+            else:
+                logger.debug(f"High confidence ({confidence_score:.2f}) - skipping verification")
+    
+    # Final validation on the chosen answer
+    final_answer = validate_and_fix_answer(final_answer, problem_latex, fallback=DEFAULT_ANSWER)
+    
+    logger.info(f"Final answer (validated): {final_answer}")
+    
+    return final_answer

@@ -1,0 +1,353 @@
+"""
+Code execution utilities for AIMO Competition Solution.
+Implements safe Python/SymPy code execution for Tool-Integrated Reasoning.
+Includes enhanced retry logic with automatic error fixing.
+"""
+
+import re
+import subprocess
+import tempfile
+import os
+from typing import Optional, Tuple
+
+from src.config import CODE_TIMEOUT, CODE_MAX_RETRIES, ENABLE_CODE_RETRY
+from src.logger import get_logger
+
+logger = get_logger(__name__)
+
+# Safe imports to prepend to executed code
+SAFE_IMPORTS = """
+import math
+import itertools
+import functools
+from fractions import Fraction
+from decimal import Decimal
+from collections import Counter, defaultdict
+
+try:
+    from sympy import *
+    from sympy.ntheory import *
+    from sympy.combinatorics import *
+except ImportError:
+    pass
+
+try:
+    import numpy as np
+except ImportError:
+    pass
+"""
+
+# Common code fixes for automatic retry
+CODE_FIXES = [
+    # Fix missing print statement
+    {
+        "pattern": r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*$",
+        "check": lambda code, output: "result" in code.lower() or "answer" in code.lower(),
+        "fix": lambda code: code + "\nprint(result if 'result' in dir() else answer if 'answer' in dir() else 'No result')"
+    },
+    # Fix integer division
+    {
+        "pattern": r"(\d+)\s*/\s*(\d+)",
+        "check": lambda code, output: "/" in code and "//" not in code,
+        "fix": lambda code: code.replace(" / ", " // ")
+    },
+    # Fix SymPy simplify issues
+    {
+        "pattern": r"simplify\(",
+        "check": lambda code, output: "simplify" in code and "sympify" not in code,
+        "fix": lambda code: "from sympy import simplify, sympify\n" + code.replace("simplify(", "simplify(sympify(").replace("))", "))")
+    },
+]
+
+
+def try_fix_code(code: str, error: str) -> Optional[str]:
+    """
+    Attempt to fix common code errors.
+    
+    Args:
+        code: Original code that failed
+        error: Error message from execution
+        
+    Returns:
+        Fixed code or None if no fix available
+    """
+    fixed_code = code
+    
+    # Fix 1: Missing variable definition
+    if "NameError" in error:
+        match = re.search(r"name '(\w+)' is not defined", error)
+        if match:
+            var_name = match.group(1)
+            # Try to find if it's a common math function
+            if var_name in ["sqrt", "sin", "cos", "tan", "log", "exp", "pi", "e"]:
+                fixed_code = f"from math import {var_name}\n" + fixed_code
+                logger.debug(f"Fixed: Added import for {var_name}")
+                return fixed_code
+            # Check if it's a SymPy symbol
+            if var_name in ["x", "y", "z", "n", "k", "m", "a", "b", "c"]:
+                fixed_code = f"from sympy import Symbol\n{var_name} = Symbol('{var_name}')\n" + fixed_code
+                logger.debug(f"Fixed: Added Symbol definition for {var_name}")
+                return fixed_code
+    
+    # Fix 2: Division by zero or modulo issues
+    if "ZeroDivisionError" in error:
+        # Can't easily fix this, but log it
+        logger.debug("ZeroDivisionError detected - cannot auto-fix")
+        return None
+    
+    # Fix 3: Type errors with print
+    if "TypeError" in error and "print" in code:
+        # Ensure print converts to int if needed
+        fixed_code = re.sub(
+            r'print\(([^)]+)\)',
+            r'print(int(\1) if isinstance(\1, (float, int)) else \1)',
+            fixed_code
+        )
+        logger.debug("Fixed: Added int conversion in print")
+        return fixed_code
+    
+    # Fix 4: SymPy evaluation issues
+    if "sympify" in error or "could not parse" in error.lower():
+        # Wrap expressions in sympify
+        fixed_code = re.sub(
+            r'(\w+)\s*=\s*([^=\n]+)$',
+            r'\1 = sympify("\2")',
+            fixed_code,
+            flags=re.MULTILINE
+        )
+        logger.debug("Fixed: Added sympify wrapping")
+        return fixed_code
+    
+    # Fix 5: Missing print for result
+    if not any(kw in code for kw in ['print(', 'print (']):
+        # Find the last assignment and print it
+        lines = fixed_code.strip().split('\n')
+        last_line = lines[-1].strip()
+        if '=' in last_line and not last_line.startswith('if') and not last_line.startswith('for'):
+            var = last_line.split('=')[0].strip()
+            fixed_code = fixed_code + f"\nprint({var})"
+            logger.debug(f"Fixed: Added print statement for {var}")
+            return fixed_code
+    
+    # Fix 6: Indentation errors
+    if "IndentationError" in error or "unexpected indent" in error.lower():
+        # Try to fix indentation by removing leading spaces
+        lines = fixed_code.split('\n')
+        fixed_lines = [line.lstrip() if not line.strip().startswith(('def ', 'class ', 'if ', 'for ', 'while ', 'try:', 'except', 'with ')) else line for line in lines]
+        fixed_code = '\n'.join(fixed_lines)
+        logger.debug("Fixed: Attempted to fix indentation")
+        return fixed_code
+    
+    return None
+
+
+def extract_code_blocks(text: str) -> list[str]:
+    """
+    Extract Python code blocks from model output.
+    
+    Args:
+        text: Model output text containing code blocks
+        
+    Returns:
+        List of extracted code strings
+    """
+    # Match ```python ... ``` blocks
+    pattern = r'```python\n(.*?)```'
+    blocks = re.findall(pattern, text, re.DOTALL)
+    
+    # Also match ```py ... ``` blocks
+    pattern_py = r'```py\n(.*?)```'
+    blocks.extend(re.findall(pattern_py, text, re.DOTALL))
+    
+    # Also match generic ``` ... ``` that looks like Python
+    pattern_generic = r'```\n(.*?)```'
+    for block in re.findall(pattern_generic, text, re.DOTALL):
+        # Check if it looks like Python code
+        if any(kw in block for kw in ['import ', 'def ', 'print(', 'for ', 'while ', '=']):
+            blocks.append(block)
+    
+    return blocks
+
+
+def execute_code(code: str, timeout: Optional[int] = None) -> Tuple[bool, str]:
+    """
+    Safely execute Python code and return output.
+    
+    Args:
+        code: Python code to execute
+        timeout: Execution timeout in seconds (uses config default if None)
+        
+    Returns:
+        Tuple of (success: bool, output: str)
+    """
+    if timeout is None:
+        timeout = CODE_TIMEOUT
+    
+    try:
+        # Create temporary file with safe imports + code
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            suffix='.py',
+            delete=False,
+            encoding='utf-8'
+        ) as f:
+            full_code = SAFE_IMPORTS + "\n" + code
+            f.write(full_code)
+            temp_path = f.name
+        
+        try:
+            # Execute the code
+            result = subprocess.run(
+                ['python', temp_path],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+            )
+            
+            if result.returncode == 0:
+                output = result.stdout.strip()
+                logger.debug(f"Code executed successfully: {output[:200]}...")
+                return True, output
+            else:
+                error = result.stderr.strip()
+                logger.debug(f"Code execution error: {error[:200]}...")
+                return False, f"Error: {error}"
+                
+        finally:
+            # Clean up temp file
+            os.unlink(temp_path)
+            
+    except subprocess.TimeoutExpired:
+        logger.warning(f"Code execution timed out after {timeout}s")
+        return False, "Error: Code execution timed out"
+    except Exception as e:
+        logger.error(f"Code execution failed: {e}")
+        return False, f"Error: {str(e)}"
+
+
+def execute_code_with_retry(
+    code: str,
+    timeout: Optional[int] = None,
+    max_retries: int = None
+) -> Tuple[bool, str, int]:
+    """
+    Execute code with automatic retry and error fixing.
+    
+    Args:
+        code: Python code to execute
+        timeout: Execution timeout in seconds
+        max_retries: Maximum retry attempts (uses config default if None)
+        
+    Returns:
+        Tuple of (success: bool, output: str, attempts: int)
+    """
+    if max_retries is None:
+        max_retries = CODE_MAX_RETRIES if ENABLE_CODE_RETRY else 0
+    
+    current_code = code
+    attempts = 0
+    last_error = ""
+    
+    for attempt in range(max_retries + 1):
+        attempts = attempt + 1
+        success, output = execute_code(current_code, timeout)
+        
+        if success:
+            if attempt > 0:
+                logger.info(f"Code succeeded after {attempt} fix(es)")
+            return True, output, attempts
+        
+        # Extract error message
+        last_error = output
+        
+        # Try to fix the code if we have retries left
+        if attempt < max_retries and ENABLE_CODE_RETRY:
+            fixed_code = try_fix_code(current_code, last_error)
+            if fixed_code and fixed_code != current_code:
+                logger.debug(f"Retry {attempt + 1}: Attempting fix for error")
+                current_code = fixed_code
+            else:
+                logger.debug(f"Retry {attempt + 1}: No fix available for error")
+                break
+        else:
+            break
+    
+    return False, last_error, attempts
+
+
+def extract_answer_from_code_output(output: str) -> Optional[int]:
+    """
+    Extract an integer answer from code execution output.
+    
+    Args:
+        output: stdout from code execution
+        
+    Returns:
+        Integer answer if found, None otherwise
+    """
+    if not output:
+        return None
+    
+    # Look for the last line that contains a number
+    lines = output.strip().split('\n')
+    
+    for line in reversed(lines):
+        line = line.strip()
+        
+        # Try to parse as integer directly
+        try:
+            return int(line)
+        except ValueError:
+            pass
+        
+        # Try to find integer in the line
+        numbers = re.findall(r'(-?\d+)', line)
+        if numbers:
+            return int(numbers[-1])
+    
+    return None
+
+
+def execute_and_extract(text: str) -> Optional[int]:
+    """
+    Extract code blocks from text, execute them with retry, and return the answer.
+    
+    Args:
+        text: Model output containing code blocks
+        
+    Returns:
+        Integer answer from code execution, or None if failed
+    """
+    code_blocks = extract_code_blocks(text)
+    
+    if not code_blocks:
+        logger.debug("No code blocks found in output")
+        return None
+    
+    logger.info(f"Found {len(code_blocks)} code block(s), executing with retry...")
+    
+    total_attempts = 0
+    
+    # Execute each code block and try to get an answer
+    for i, code in enumerate(code_blocks):
+        logger.debug(f"Executing code block {i + 1}/{len(code_blocks)}")
+        
+        # Use enhanced retry logic
+        success, output, attempts = execute_code_with_retry(code)
+        total_attempts += attempts
+        
+        if success and output:
+            answer = extract_answer_from_code_output(output)
+            if answer is not None:
+                if attempts > 1:
+                    logger.info(f"Code execution returned answer: {answer} (after {attempts} attempt(s))")
+                else:
+                    logger.info(f"Code execution returned answer: {answer}")
+                return answer
+    
+    if total_attempts > len(code_blocks):
+        logger.debug(f"No valid answer from code execution (tried {total_attempts} attempts across {len(code_blocks)} blocks)")
+    else:
+        logger.debug("No valid answer from code execution")
+    return None

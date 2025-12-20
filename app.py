@@ -1,27 +1,40 @@
-import re
+"""
+AIMO Competition Solution
+Main entry point for Kaggle submission.
+"""
 
-def clean_latex(text: str) -> str:
-    # Normalize line breaks
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+from src.solver import solve_math_problem
+from src.evaluation import test_locally
+from src.logger import get_logger
 
-    # Remove purely visual spacing commands
-    text = re.sub(r"\\[,;!]", " ", text)
+logger = get_logger(__name__)
 
-    # Remove \left and \right (visual only)
-    text = re.sub(r"\\left\s*", "", text)
-    text = re.sub(r"\\right\s*", "", text)
 
-    # Normalize equation environments to $$
-    text = re.sub(
-        r"\\begin\{equation\*?\}(.*?)\\end\{equation\*?\}",
-        r"$$\1$$",
-        text,
-        flags=re.S
-    )
+def main():
+    """Main entry point for AIMO competition submission."""
+    from kaggle_evaluation.aimo_3_gateway import AIMOService
+    
+    logger.info("Starting AIMO solution")
+    service = AIMOService()
 
-    # Collapse excessive whitespace
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    answers = []
+    for idx, problem in enumerate(service):
+        problem_id = problem["id"]
+        text = problem["text"]
+        
+        logger.info(f"Solving problem {idx + 1}: {problem_id}")
+        ans = solve_math_problem(text)
+        
+        answers.append({"id": problem_id, "answer": ans})
+        service.write_answer(problem, ans)
+        
+        logger.info(f"Problem {problem_id} -> Answer: {ans}")
 
-    return text.strip()
+    service.finish()
+    logger.info(f"Submission complete. Solved {len(answers)} problems.")
 
+
+if __name__ == "__main__":
+    # Use test_locally() for development
+    # Use main() for Kaggle submission
+    test_locally(num_samples=5)
