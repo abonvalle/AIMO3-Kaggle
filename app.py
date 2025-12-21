@@ -37,4 +37,4 @@ def main():
 if __name__ == "__main__":
     # Use test_locally() for development
     # Use main() for Kaggle submission
-    test_locally(num_samples=5)
+    test_locally(num_samples=5, save_traces=True, traces_dir="logs")

@@ -59,3 +59,4 @@ Thumbs.db
 !AIMO3_Reference_Problems.pdf
 .cache/
 *.log
+logs/

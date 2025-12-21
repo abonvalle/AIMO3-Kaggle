@@ -185,6 +185,7 @@ def _solve_single_attempt_gguf(
         "code_text_agree": False,
         "is_refinement": custom_prompt is not None,
         "temperature": temperature,
+        "generated_text": "",
     }
     
     try:
@@ -198,6 +199,9 @@ def _solve_single_attempt_gguf(
         )
         
         logger.debug(f"Attempt {attempt_num}: Generation complete, {len(generated_text)} chars")
+        
+        # Store generated text in metadata for trace saving
+        metadata["generated_text"] = generated_text
         
         # Try code execution first if enabled
         code_answer = None
@@ -292,6 +296,7 @@ def _solve_single_attempt_transformers(
         "code_text_agree": False,
         "is_refinement": custom_prompt is not None,
         "temperature": temperature,
+        "generated_text": "",
     }
     
     try:
@@ -323,6 +328,9 @@ def _solve_single_attempt_transformers(
         
         thread.join()
         logger.debug(f"Attempt {attempt_num}: Generation complete, {token_count} tokens")
+        
+        # Store generated text in metadata for trace saving
+        metadata["generated_text"] = generated_text
         
         # Try code execution first if enabled
         code_answer = None
@@ -645,3 +653,229 @@ def solve_math_problem(problem_latex: str) -> int:
     logger.info(f"Final answer (validated): {final_answer}")
     
     return final_answer
+
+
+def solve_math_problem_with_traces(problem_latex: str) -> tuple[int, list[dict]]:
+    """
+    Solve a mathematical problem and return the answer along with all thinking traces.
+    
+    This function is similar to solve_math_problem but also returns metadata including
+    the generated text (thinking traces) for each attempt.
+    
+    Args:
+        problem_latex: Problem statement in LaTeX format
+        
+    Returns:
+        Tuple of (integer answer, list of metadata dicts with traces)
+    """
+    from src.prompt import build_prompt_refinement
+    
+    # Use cached model for efficiency
+    model, tokenizer = get_cached_model_and_tokenizer()
+    
+    # Classify the problem to get specialized hints
+    classification_info = get_classification_info(problem_latex)
+    problem_type = classification_info["type"]
+    hints = classification_info["hints"]
+    difficulty = classification_info["difficulty"]
+    
+    logger.info(f"Problem classified as: {problem_type} (difficulty: {difficulty})")
+    if hints:
+        logger.debug(f"Using hints: {hints[:100]}...")
+    
+    # Determine number of attempts based on difficulty
+    num_attempts = get_num_attempts_for_difficulty(difficulty)
+    logger.info(f"Using {num_attempts} attempts for {difficulty} difficulty problem")
+    
+    answers = []
+    all_metadata = []
+    
+    # Phase 1: Initial attempts with temperature scheduling and early stopping
+    for i in range(num_attempts):
+        temp = get_temperature_for_attempt(i + 1)
+        logger.info(f"Attempt {i + 1}/{num_attempts} (temperature={temp})")
+        
+        # Temperature scheduling handles greedy vs sampling automatically
+        use_sampling = temp > 0
+        
+        answer, metadata = solve_single_attempt(
+            problem_latex,
+            model,
+            tokenizer,
+            attempt_num=i + 1,
+            use_sampling=use_sampling,
+            hints=hints,
+            problem_type=problem_type
+        )
+        
+        # Store metadata for weighted voting
+        all_metadata.append(metadata)
+        
+        # Validate and fix each answer before adding to list
+        if answer is not None:
+            answer = validate_and_fix_answer(
+                answer, 
+                problem_latex, 
+                fallback=DEFAULT_ANSWER,
+                problem_type=problem_type,
+                all_attempts=answers  # Pass previous answers for outlier detection
+            )
+        
+        answers.append(answer)
+        logger.info(f"Attempt {i + 1} answer: {answer} (code_success={metadata['code_success']}, has_boxed={metadata['has_boxed']})")
+        
+        # Check for early stopping
+        should_stop, current_agreement = check_early_stopping(answers)
+        if should_stop:
+            logger.info(f"Early stopping: {current_agreement:.0%} agreement reached")
+            break
+    
+    # Check agreement between attempts
+    agreement_info = check_answer_agreement(answers)
+    logger.info(f"Answer agreement: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
+    if agreement_info['unique_answers'] > 1:
+        logger.info(f"Answer distribution: {agreement_info['distribution']}")
+    
+    # Phase 2: Iterative refinement if agreement is low
+    if (ENABLE_ITERATIVE_REFINEMENT and 
+        agreement_info['agreement'] < REFINEMENT_THRESHOLD and
+        agreement_info['unique_answers'] > 1):
+        
+        logger.info(f"Low agreement ({agreement_info['agreement']:.0%}) - initiating iterative refinement")
+        
+        for refine_i in range(MAX_REFINEMENT_ATTEMPTS):
+            refine_num = NUM_ATTEMPTS + refine_i + 1
+            logger.info(f"Refinement attempt {refine_i + 1}/{MAX_REFINEMENT_ATTEMPTS}")
+            
+            # Build refinement prompt with info about disagreement
+            valid_answers = [a for a in answers if a is not None]
+            refinement_prompt = build_prompt_refinement(
+                problem_latex,
+                valid_answers,
+                agreement_info['distribution'],
+                hints=hints
+            )
+            
+            # Run refinement attempt with custom prompt
+            answer, metadata = solve_single_attempt(
+                problem_latex,
+                model,
+                tokenizer,
+                attempt_num=refine_num,
+                use_sampling=True,  # Use sampling for diversity
+                hints=hints,
+                custom_prompt=refinement_prompt
+            )
+            
+            # Mark as refinement attempt and give it bonus weight
+            metadata["is_refinement"] = True
+            all_metadata.append(metadata)
+            
+            if answer is not None:
+                answer = validate_and_fix_answer(
+                    answer, 
+                    problem_latex, 
+                    fallback=DEFAULT_ANSWER,
+                    problem_type=problem_type,
+                    all_attempts=answers
+                )
+            
+            answers.append(answer)
+            logger.info(f"Refinement {refine_i + 1} answer: {answer} (code_success={metadata['code_success']})")
+            
+            # Re-check agreement
+            new_agreement_info = check_answer_agreement(answers)
+            if new_agreement_info['agreement'] >= REFINEMENT_THRESHOLD:
+                logger.info(f"Agreement improved to {new_agreement_info['agreement']:.0%} - stopping refinement")
+                agreement_info = new_agreement_info
+                break
+            agreement_info = new_agreement_info
+    
+    # Use weighted voting with metadata for better accuracy
+    weighted_answer = weighted_majority_vote(answers, all_metadata)
+    simple_answer = majority_vote(answers)
+    
+    if weighted_answer != simple_answer:
+        logger.info(f"Weighted vote ({weighted_answer}) differs from simple majority ({simple_answer})")
+    
+    # Prefer weighted vote
+    final_answer = weighted_answer
+    
+    # Phase 3: Verification pass if confidence is low
+    if ENABLE_VERIFICATION:
+        # Calculate confidence metrics
+        valid_answers = [a for a in answers if a is not None]
+        if valid_answers:
+            # Check if we should verify based on agreement
+            should_verify = agreement_info['agreement'] < VERIFICATION_AGREEMENT_THRESHOLD
+            
+            # Also verify if confidence indicator from metadata is low
+            # (e.g., no code success, no boxed answers)
+            code_successes = sum(1 for m in all_metadata if m.get('code_success'))
+            boxed_count = sum(1 for m in all_metadata if m.get('has_boxed'))
+            confidence_score = (code_successes + boxed_count) / (2 * len(all_metadata)) if all_metadata else 0
+            
+            if confidence_score < VERIFICATION_CONFIDENCE_THRESHOLD:
+                should_verify = True
+                logger.info(f"Low confidence score ({confidence_score:.2f}) - triggering verification")
+            
+            if should_verify:
+                logger.info(f"Running verification pass for answer: {final_answer}")
+                
+                # Use Chain-of-Thought verification if enabled (more thorough)
+                if ENABLE_COT_VERIFICATION:
+                    logger.info("Using Chain-of-Thought verification")
+                    verification_prompt = build_prompt_cot_verification(
+                        problem_latex,
+                        final_answer,
+                        problem_type=problem_type
+                    )
+                    verify_temperature = COT_VERIFICATION_TEMPERATURE
+                else:
+                    verification_prompt = build_prompt_verification(
+                        problem_latex,
+                        final_answer,
+                        hints=hints
+                    )
+                    verify_temperature = 0.3
+                
+                # Run verification with low temperature for more deterministic check
+                verified_answer, verify_metadata = solve_single_attempt(
+                    problem_latex,
+                    model,
+                    tokenizer,
+                    attempt_num=len(answers) + 1,
+                    use_sampling=True,
+                    hints=hints,
+                    custom_prompt=verification_prompt,
+                    temperature_override=verify_temperature,
+                    problem_type=problem_type
+                )
+                
+                verify_metadata["is_verification"] = True
+                all_metadata.append(verify_metadata)
+                
+                if verified_answer is not None:
+                    verified_answer = validate_and_fix_answer(verified_answer, problem_latex, fallback=final_answer)
+                    
+                    if verified_answer == final_answer:
+                        logger.info(f"Verification CONFIRMED answer: {final_answer}")
+                    else:
+                        # Verification suggests different answer - decide whether to trust it
+                        # Only change if verification had high confidence indicators
+                        if verify_metadata.get('code_success') or verify_metadata.get('has_boxed'):
+                            logger.info(f"Verification CHANGED answer: {final_answer} -> {verified_answer}")
+                            final_answer = verified_answer
+                        else:
+                            logger.info(f"Verification suggested {verified_answer} but keeping original {final_answer} (low verification confidence)")
+                else:
+                    logger.info(f"Verification returned no answer, keeping: {final_answer}")
+            else:
+                logger.debug(f"High confidence ({confidence_score:.2f}) - skipping verification")
+    
+    # Final validation on the chosen answer
+    final_answer = validate_and_fix_answer(final_answer, problem_latex, fallback=DEFAULT_ANSWER)
+    
+    logger.info(f"Final answer (validated): {final_answer}")
+    
+    return final_answer, all_metadata

@@ -29,7 +29,7 @@ def load_reference_data(filepath: str = "reference.csv") -> pd.DataFrame:
 def split_train_validation(
     data: Union[pd.DataFrame, str] = "reference.csv",
     val_size: float = 0.2,
-    random_state: int = 42,
+    random_state: int = None,
     shuffle: bool = True
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
