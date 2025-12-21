@@ -36,13 +36,24 @@ DEFAULT_ANSWER = 0
 # -----------------------------------------------------------------------------
 # Voting / Multi-attempt Configuration
 # -----------------------------------------------------------------------------
-NUM_ATTEMPTS = 5  # Increased for better coverage
+NUM_ATTEMPTS = 5  # Base number of attempts (can be adjusted by difficulty)
 TEMPERATURE = 0.7  # Base temperature for sampling (used if scheduling disabled)
 
 # Temperature scheduling: gradually increase diversity across attempts
 # First attempt is always greedy (temp=0), subsequent use this schedule
 ENABLE_TEMPERATURE_SCHEDULING = True
 TEMPERATURE_SCHEDULE = [0.0, 0.3, 0.5, 0.7, 0.9]  # One per attempt
+
+# Adaptive attempts based on problem difficulty
+ENABLE_ADAPTIVE_ATTEMPTS = True
+EASY_PROBLEM_ATTEMPTS = 3  # Fewer attempts for easy problems
+MEDIUM_PROBLEM_ATTEMPTS = 5  # Standard attempts
+HARD_PROBLEM_ATTEMPTS = 7  # More attempts for hard problems
+
+# Early stopping on consensus
+ENABLE_EARLY_STOPPING = True
+EARLY_STOPPING_THRESHOLD = 0.8  # Stop if agreement >= 80%
+EARLY_STOPPING_MIN_ATTEMPTS = 3  # Minimum attempts before early stopping
 
 # Iterative refinement settings
 ENABLE_ITERATIVE_REFINEMENT = True  # Whether to refine when confidence is low
@@ -71,12 +82,27 @@ EMBEDDING_CLASSIFICATION_THRESHOLD = 0.5  # Minimum similarity to classify
 # -----------------------------------------------------------------------------
 # Code Execution Configuration
 # -----------------------------------------------------------------------------
-CODE_TIMEOUT = 10  # Timeout in seconds for code execution
+CODE_TIMEOUT = 60  # Timeout in seconds for code execution
 ENABLE_CODE_EXECUTION = True  # Whether to execute code blocks from model output
 
 # Enhanced code retry settings
 CODE_MAX_RETRIES = 2  # Maximum retries for failed code execution
 ENABLE_CODE_RETRY = True  # Whether to retry with fixes on code failure
+
+# Multi-turn code execution (let model see output and iterate)
+ENABLE_MULTI_TURN_CODE = True  # Allow model to see code output and refine
+MAX_CODE_TURNS = 2  # Maximum code execution iterations per attempt
+
+# -----------------------------------------------------------------------------
+# Answer Validation Configuration
+# -----------------------------------------------------------------------------
+# Answer reasonableness bounds (common in AIMO)
+ENABLE_ANSWER_BOUNDS_CHECK = True
+DEFAULT_ANSWER_LOWER_BOUND = 0  # Most AIMO answers are non-negative
+DEFAULT_ANSWER_UPPER_BOUND = 10**9  # Reasonable upper bound
+
+# Auto-apply modulo from problem
+ENABLE_AUTO_MODULO = True
 
 # -----------------------------------------------------------------------------
 # Hugging Face Token

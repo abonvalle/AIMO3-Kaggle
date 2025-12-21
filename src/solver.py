@@ -12,13 +12,16 @@ from src.config import (
     ENABLE_ITERATIVE_REFINEMENT, REFINEMENT_THRESHOLD, MAX_REFINEMENT_ATTEMPTS,
     ENABLE_TEMPERATURE_SCHEDULING, TEMPERATURE_SCHEDULE,
     ENABLE_VERIFICATION, VERIFICATION_CONFIDENCE_THRESHOLD, VERIFICATION_AGREEMENT_THRESHOLD,
-    ENABLE_COT_VERIFICATION, COT_VERIFICATION_TEMPERATURE
+    ENABLE_COT_VERIFICATION, COT_VERIFICATION_TEMPERATURE,
+    ENABLE_ADAPTIVE_ATTEMPTS, EASY_PROBLEM_ATTEMPTS, MEDIUM_PROBLEM_ATTEMPTS, HARD_PROBLEM_ATTEMPTS,
+    ENABLE_EARLY_STOPPING, EARLY_STOPPING_THRESHOLD, EARLY_STOPPING_MIN_ATTEMPTS,
+    ENABLE_MULTI_TURN_CODE
 )
 from src.model import get_model_and_tokenizer, is_gguf_backend, generate_gguf
 from src.answer import extract_answer, extract_boxed_answer
 from src.voting import majority_vote, weighted_majority_vote
 from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification
-from src.code_executor import execute_and_extract
+from src.code_executor import execute_and_extract, execute_and_extract_multi_turn, build_code_continuation_prompt
 from src.validation import validate_and_fix_answer, check_answer_agreement
 from src.classification import get_classification_info
 from src.logger import get_logger
@@ -89,6 +92,61 @@ def get_temperature_for_attempt(attempt_num: int) -> float:
         return TEMPERATURE_SCHEDULE[-1] if TEMPERATURE_SCHEDULE else TEMPERATURE
 
 
+def get_num_attempts_for_difficulty(difficulty: str) -> int:
+    """
+    Get the number of attempts based on problem difficulty.
+    
+    Args:
+        difficulty: Problem difficulty ('easy', 'medium', 'hard')
+        
+    Returns:
+        Number of attempts to use
+    """
+    if not ENABLE_ADAPTIVE_ATTEMPTS:
+        return NUM_ATTEMPTS
+    
+    if difficulty == "easy":
+        return EASY_PROBLEM_ATTEMPTS
+    elif difficulty == "hard":
+        return HARD_PROBLEM_ATTEMPTS
+    else:  # medium or unknown
+        return MEDIUM_PROBLEM_ATTEMPTS
+
+
+def check_early_stopping(answers: list, min_attempts: int = EARLY_STOPPING_MIN_ATTEMPTS) -> tuple[bool, float]:
+    """
+    Check if we should stop early due to high agreement.
+    
+    Args:
+        answers: List of answers so far
+        min_attempts: Minimum attempts before early stopping
+        
+    Returns:
+        Tuple of (should_stop, agreement_ratio)
+    """
+    if not ENABLE_EARLY_STOPPING:
+        return False, 0.0
+    
+    if len(answers) < min_attempts:
+        return False, 0.0
+    
+    valid_answers = [a for a in answers if a is not None]
+    if not valid_answers:
+        return False, 0.0
+    
+    from collections import Counter
+    counter = Counter(valid_answers)
+    most_common_count = counter.most_common(1)[0][1]
+    agreement = most_common_count / len(valid_answers)
+    
+    should_stop = agreement >= EARLY_STOPPING_THRESHOLD
+    
+    if should_stop:
+        logger.info(f"Early stopping triggered: {agreement:.0%} agreement after {len(answers)} attempts")
+    
+    return should_stop, agreement
+
+
 def _solve_single_attempt_gguf(
     problem_latex: str,
     model,
@@ -143,11 +201,29 @@ def _solve_single_attempt_gguf(
         
         # Try code execution first if enabled
         code_answer = None
+        code_turns = 1
         if ENABLE_CODE_EXECUTION:
-            code_answer = execute_and_extract(generated_text)
+            if ENABLE_MULTI_TURN_CODE:
+                # Multi-turn code execution: allow model to see output and iterate
+                def generate_continuation(prompt: str) -> str:
+                    return generate_gguf(model, prompt, max_tokens=MAX_NEW_TOKENS // 2, temperature=temperature)
+                
+                code_answer, updated_text, code_turns = execute_and_extract_multi_turn(
+                    generated_text,
+                    generate_continuation,
+                    build_code_continuation_prompt,
+                    problem_latex
+                )
+                if code_turns > 1:
+                    logger.info(f"Attempt {attempt_num}: Multi-turn code used {code_turns} turns")
+            else:
+                # Single-turn code execution
+                code_answer = execute_and_extract(generated_text)
+            
             if code_answer is not None:
                 metadata["code_answer"] = code_answer
                 metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
                 logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
         
         # Extract boxed answer first (more reliable)
@@ -250,11 +326,37 @@ def _solve_single_attempt_transformers(
         
         # Try code execution first if enabled
         code_answer = None
+        code_turns = 1
         if ENABLE_CODE_EXECUTION:
-            code_answer = execute_and_extract(generated_text)
+            if ENABLE_MULTI_TURN_CODE:
+                # Multi-turn code execution for transformers backend
+                def generate_continuation(cont_prompt: str) -> str:
+                    cont_inputs = tokenizer(cont_prompt, return_tensors="pt").to(model.device)
+                    cont_output = model.generate(
+                        **cont_inputs,
+                        max_new_tokens=MAX_NEW_TOKENS // 2,
+                        do_sample=temperature > 0,
+                        temperature=temperature if temperature > 0 else 1.0,
+                        pad_token_id=tokenizer.eos_token_id
+                    )
+                    return tokenizer.decode(cont_output[0], skip_special_tokens=True)[len(cont_prompt):]
+                
+                code_answer, updated_text, code_turns = execute_and_extract_multi_turn(
+                    generated_text,
+                    generate_continuation,
+                    build_code_continuation_prompt,
+                    problem_latex
+                )
+                if code_turns > 1:
+                    logger.info(f"Attempt {attempt_num}: Multi-turn code used {code_turns} turns")
+            else:
+                # Single-turn code execution
+                code_answer = execute_and_extract(generated_text)
+            
             if code_answer is not None:
                 metadata["code_answer"] = code_answer
                 metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
                 logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
         
         # Extract boxed answer first (more reliable)
@@ -348,13 +450,17 @@ def solve_math_problem(problem_latex: str) -> int:
     if hints:
         logger.debug(f"Using hints: {hints[:100]}...")
     
+    # Determine number of attempts based on difficulty
+    num_attempts = get_num_attempts_for_difficulty(difficulty)
+    logger.info(f"Using {num_attempts} attempts for {difficulty} difficulty problem")
+    
     answers = []
     all_metadata = []
     
-    # Phase 1: Initial attempts with temperature scheduling
-    for i in range(NUM_ATTEMPTS):
+    # Phase 1: Initial attempts with temperature scheduling and early stopping
+    for i in range(num_attempts):
         temp = get_temperature_for_attempt(i + 1)
-        logger.info(f"Attempt {i + 1}/{NUM_ATTEMPTS} (temperature={temp})")
+        logger.info(f"Attempt {i + 1}/{num_attempts} (temperature={temp})")
         
         # Temperature scheduling handles greedy vs sampling automatically
         use_sampling = temp > 0
@@ -374,10 +480,22 @@ def solve_math_problem(problem_latex: str) -> int:
         
         # Validate and fix each answer before adding to list
         if answer is not None:
-            answer = validate_and_fix_answer(answer, problem_latex, fallback=DEFAULT_ANSWER)
+            answer = validate_and_fix_answer(
+                answer, 
+                problem_latex, 
+                fallback=DEFAULT_ANSWER,
+                problem_type=problem_type,
+                all_attempts=answers  # Pass previous answers for outlier detection
+            )
         
         answers.append(answer)
         logger.info(f"Attempt {i + 1} answer: {answer} (code_success={metadata['code_success']}, has_boxed={metadata['has_boxed']})")
+        
+        # Check for early stopping
+        should_stop, current_agreement = check_early_stopping(answers)
+        if should_stop:
+            logger.info(f"Early stopping: {current_agreement:.0%} agreement reached")
+            break
     
     # Check agreement between attempts
     agreement_info = check_answer_agreement(answers)
@@ -421,7 +539,13 @@ def solve_math_problem(problem_latex: str) -> int:
             all_metadata.append(metadata)
             
             if answer is not None:
-                answer = validate_and_fix_answer(answer, problem_latex, fallback=DEFAULT_ANSWER)
+                answer = validate_and_fix_answer(
+                    answer, 
+                    problem_latex, 
+                    fallback=DEFAULT_ANSWER,
+                    problem_type=problem_type,
+                    all_attempts=answers
+                )
             
             answers.append(answer)
             logger.info(f"Refinement {refine_i + 1} answer: {answer} (code_success={metadata['code_success']})")

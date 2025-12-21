@@ -55,6 +55,9 @@ def weighted_majority_vote(
     - Code and text answer agreement (+0.3)
     - Greedy decoding (first attempt) (+0.2)
     - Boxed answer found (+0.2)
+    - Verification pass confirmed (+0.4)
+    - Refinement attempt (+0.1)
+    - Low temperature (<= 0.3) (+0.1)
     
     Args:
         answers: List of integer answers (may contain None)
@@ -65,6 +68,9 @@ def weighted_majority_vote(
             - has_boxed: Whether answer was in \\boxed{}
             - attempt_num: Attempt number (1 = greedy)
             - code_text_agree: Whether code and text answers matched
+            - is_verification: Whether this was a verification pass
+            - is_refinement: Whether this was a refinement attempt
+            - temperature: Temperature used for generation
         default: Default answer if no valid votes
         
     Returns:
@@ -92,7 +98,7 @@ def weighted_majority_vote(
             reasons.append("code_text_agree")
         
         # Boost for greedy decoding (more deterministic)
-        if metadata.get("attempt_num") == 1:
+        if metadata.get("is_greedy") or metadata.get("attempt_num") == 1:
             weight += 0.2
             reasons.append("greedy")
         
@@ -100,6 +106,22 @@ def weighted_majority_vote(
         if metadata.get("has_boxed"):
             weight += 0.2
             reasons.append("boxed")
+        
+        # Boost for verification pass (most trusted)
+        if metadata.get("is_verification"):
+            weight += 0.4
+            reasons.append("verification")
+        
+        # Small boost for refinement (considered previous attempts)
+        if metadata.get("is_refinement"):
+            weight += 0.1
+            reasons.append("refinement")
+        
+        # Boost for low temperature (more deterministic)
+        temp = metadata.get("temperature", 1.0)
+        if temp is not None and temp <= 0.3:
+            weight += 0.1
+            reasons.append("low_temp")
         
         scores[answer] += weight
         vote_details[answer].append({

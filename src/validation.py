@@ -1,11 +1,17 @@
 """
 Answer validation utilities for AIMO Competition Solution.
 Validates answers against problem constraints and sanity checks.
+Includes answer reasonableness checking.
 """
 
 import re
 from typing import Optional, Tuple
 
+from src.config import (
+    ENABLE_ANSWER_BOUNDS_CHECK, 
+    DEFAULT_ANSWER_LOWER_BOUND, 
+    DEFAULT_ANSWER_UPPER_BOUND
+)
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -67,6 +73,144 @@ def extract_constraints(problem: str) -> dict:
         constraints['upper_bound'] = 999
     
     return constraints
+
+
+# Problem type to expected answer range mapping
+PROBLEM_TYPE_BOUNDS = {
+    "counting": (0, 10**12),  # Counting problems: non-negative
+    "combinatorics": (0, 10**15),  # Large combinatorial numbers
+    "number_theory": (0, 10**9),  # Usually bounded by problem constraints
+    "geometry": (0, 10**6),  # Often areas, lengths - usually smaller
+    "algebra": (-10**9, 10**9),  # Can be negative
+    "probability": (0, 10**6),  # Often expressed as fractions -> integers
+    "general": (DEFAULT_ANSWER_LOWER_BOUND, DEFAULT_ANSWER_UPPER_BOUND),
+}
+
+
+def check_answer_reasonableness(
+    answer: int,
+    problem: str,
+    problem_type: str = "general",
+    all_attempts: list[int] = None
+) -> Tuple[bool, float, str]:
+    """
+    Check if an answer is reasonable based on multiple heuristics.
+    
+    Args:
+        answer: The proposed answer
+        problem: Problem text
+        problem_type: Classified problem type
+        all_attempts: List of all answer attempts (for outlier detection)
+        
+    Returns:
+        Tuple of (is_reasonable, confidence, reason)
+    """
+    if not ENABLE_ANSWER_BOUNDS_CHECK:
+        return True, 1.0, "Bounds checking disabled"
+    
+    confidence = 1.0
+    issues = []
+    
+    # 1. Check against problem type bounds
+    lower, upper = PROBLEM_TYPE_BOUNDS.get(problem_type, PROBLEM_TYPE_BOUNDS["general"])
+    if answer < lower:
+        issues.append(f"Below expected range for {problem_type}")
+        confidence *= 0.7
+    elif answer > upper:
+        issues.append(f"Above expected range for {problem_type}")
+        confidence *= 0.7
+    
+    # 2. Check for "magic" suspicious values
+    suspicious_values = [
+        (0, "Zero is often a default, not computed"),
+        (-1, "Negative one often indicates error"),
+        (999999999, "Looks like a placeholder/overflow"),
+        (1000000007, "Common modulo value, might be error"),
+    ]
+    for suspicious, reason in suspicious_values:
+        if answer == suspicious:
+            issues.append(reason)
+            confidence *= 0.8
+    
+    # 3. Outlier detection if we have multiple attempts
+    if all_attempts and len(all_attempts) >= 2:
+        valid_attempts = [a for a in all_attempts if a is not None]
+        if valid_attempts:
+            # Check if answer is a significant outlier
+            sorted_attempts = sorted(valid_attempts)
+            median = sorted_attempts[len(sorted_attempts) // 2]
+            
+            if median != 0 and answer != 0:
+                ratio = max(answer, median) / min(abs(answer), abs(median))
+                if ratio > 100:  # More than 100x different from median
+                    issues.append(f"Significant outlier (ratio={ratio:.0f}x from median)")
+                    confidence *= 0.5
+    
+    # 4. Check problem text for clues about expected answer magnitude
+    problem_lower = problem.lower()
+    
+    # If problem mentions "small" or limited range
+    if any(phrase in problem_lower for phrase in ['smallest', 'minimum', 'least']):
+        if answer > 10**6:
+            issues.append("Answer seems large for a 'smallest/minimum' problem")
+            confidence *= 0.8
+    
+    # If problem mentions specific bounds
+    if 'between 0 and' in problem_lower:
+        bound_match = re.search(r'between 0 and (\d+)', problem_lower)
+        if bound_match:
+            upper_bound = int(bound_match.group(1))
+            if answer < 0 or answer > upper_bound:
+                issues.append(f"Outside stated range [0, {upper_bound}]")
+                confidence *= 0.5
+    
+    # 5. Check for digit patterns that suggest bugs
+    answer_str = str(abs(answer))
+    if len(answer_str) > 3:
+        # Repeated digits might indicate overflow or bug
+        if len(set(answer_str)) == 1:  # All same digit
+            issues.append("Repeated digit pattern (possible overflow)")
+            confidence *= 0.6
+    
+    is_reasonable = len(issues) == 0 or confidence >= 0.5
+    reason = "; ".join(issues) if issues else "Reasonable"
+    
+    if issues:
+        logger.debug(f"Answer {answer} reasonableness issues: {reason} (confidence={confidence:.2f})")
+    
+    return is_reasonable, confidence, reason
+
+
+def rank_answers_by_reasonableness(
+    answers: list[int],
+    problem: str,
+    problem_type: str = "general"
+) -> list[Tuple[int, float]]:
+    """
+    Rank a list of answers by their reasonableness scores.
+    
+    Args:
+        answers: List of candidate answers
+        problem: Problem text
+        problem_type: Classified problem type
+        
+    Returns:
+        List of (answer, confidence) sorted by confidence descending
+    """
+    scored_answers = []
+    
+    for answer in answers:
+        if answer is None:
+            continue
+        is_reasonable, confidence, _ = check_answer_reasonableness(
+            answer, problem, problem_type, answers
+        )
+        scored_answers.append((answer, confidence))
+    
+    # Sort by confidence descending
+    scored_answers.sort(key=lambda x: x[1], reverse=True)
+    
+    return scored_answers
 
 
 def validate_answer_basic(answer: Optional[int], problem: str) -> Tuple[bool, str]:
@@ -134,7 +278,9 @@ def apply_modulo_constraint(answer: int, problem: str) -> int:
 def validate_and_fix_answer(
     answer: Optional[int],
     problem: str,
-    fallback: int = 0
+    fallback: int = 0,
+    problem_type: str = "general",
+    all_attempts: list[int] = None
 ) -> int:
     """
     Validate answer and attempt to fix common issues.
@@ -143,6 +289,8 @@ def validate_and_fix_answer(
         answer: The proposed answer
         problem: Problem text for context
         fallback: Fallback answer if validation fails completely
+        problem_type: Classified problem type for bounds checking
+        all_attempts: All answer attempts for outlier detection
         
     Returns:
         Validated (and possibly corrected) answer
@@ -154,34 +302,43 @@ def validate_and_fix_answer(
     # First apply modulo if needed
     answer = apply_modulo_constraint(answer, problem)
     
-    # Run validation
+    # Run basic validation
     is_valid, reason = validate_answer_basic(answer, problem)
     
-    if is_valid:
-        logger.debug(f"Answer {answer} passed validation")
-        return answer
+    if not is_valid:
+        logger.warning(f"Basic validation failed: {reason}")
+        
+        # Try to fix common issues
+        constraints = extract_constraints(problem)
+        
+        # If should be positive but negative, try absolute value
+        if constraints.get('positive') and answer < 0:
+            fixed = abs(answer)
+            is_valid_fixed, _ = validate_answer_basic(fixed, problem)
+            if is_valid_fixed:
+                logger.info(f"Fixed negative answer: {answer} -> {fixed}")
+                answer = fixed
+        
+        # If too large and has modulo, reapply
+        if abs(answer) > 10**12 and 'modulo' in constraints:
+            fixed = answer % constraints['modulo']
+            logger.info(f"Re-applied modulo for large answer: {answer} -> {fixed}")
+            answer = fixed
     
-    logger.warning(f"Validation failed: {reason}")
+    # Run reasonableness check
+    is_reasonable, confidence, reason = check_answer_reasonableness(
+        answer, problem, problem_type, all_attempts
+    )
     
-    # Try to fix common issues
-    constraints = extract_constraints(problem)
+    if not is_reasonable:
+        logger.warning(f"Answer {answer} flagged as potentially unreasonable: {reason}")
+        # We still return the answer but log the concern
+        # In weighted voting, this could reduce its weight
+    elif confidence < 0.7:
+        logger.info(f"Answer {answer} has reduced confidence ({confidence:.2f}): {reason}")
+    else:
+        logger.debug(f"Answer {answer} passed all validation checks")
     
-    # If should be positive but negative, try absolute value
-    if constraints.get('positive') and answer < 0:
-        fixed = abs(answer)
-        is_valid, _ = validate_answer_basic(fixed, problem)
-        if is_valid:
-            logger.info(f"Fixed negative answer: {answer} -> {fixed}")
-            return fixed
-    
-    # If too large and has modulo, reapply
-    if abs(answer) > 10**12 and 'modulo' in constraints:
-        fixed = answer % constraints['modulo']
-        logger.info(f"Re-applied modulo for large answer: {answer} -> {fixed}")
-        return fixed
-    
-    # If still invalid, return as-is (might still be correct)
-    logger.warning(f"Could not fix answer {answer}, returning as-is")
     return answer
 
 

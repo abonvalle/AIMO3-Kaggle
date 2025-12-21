@@ -10,7 +10,7 @@ import tempfile
 import os
 from typing import Optional, Tuple
 
-from src.config import CODE_TIMEOUT, CODE_MAX_RETRIES, ENABLE_CODE_RETRY
+from src.config import CODE_TIMEOUT, CODE_MAX_RETRIES, ENABLE_CODE_RETRY, ENABLE_MULTI_TURN_CODE, MAX_CODE_TURNS
 from src.logger import get_logger
 
 logger = get_logger(__name__)
@@ -351,3 +351,137 @@ def execute_and_extract(text: str) -> Optional[int]:
     else:
         logger.debug("No valid answer from code execution")
     return None
+
+
+def execute_and_extract_multi_turn(
+    initial_text: str,
+    generate_fn: callable,
+    build_continuation_prompt_fn: callable,
+    problem_latex: str = "",
+) -> Tuple[Optional[int], str, int]:
+    """
+    Execute code with multi-turn feedback - allows model to see output and iterate.
+    
+    This is the enhanced version that enables the model to see code execution 
+    results and refine its approach if needed.
+    
+    Args:
+        initial_text: Initial model output containing code blocks
+        generate_fn: Function to generate more text, signature: (prompt) -> text
+        build_continuation_prompt_fn: Function to build continuation prompt,
+                                       signature: (problem, code, output, error) -> prompt
+        problem_latex: Original problem for context
+        
+    Returns:
+        Tuple of (answer, final_text, num_turns)
+    """
+    if not ENABLE_MULTI_TURN_CODE:
+        # Fall back to single-turn execution
+        answer = execute_and_extract(initial_text)
+        return answer, initial_text, 1
+    
+    current_text = initial_text
+    all_text = initial_text  # Accumulate all generated text
+    
+    for turn in range(MAX_CODE_TURNS):
+        code_blocks = extract_code_blocks(current_text)
+        
+        if not code_blocks:
+            logger.debug(f"Turn {turn + 1}: No code blocks found")
+            if turn == 0:
+                return None, all_text, turn + 1
+            break
+        
+        # Try executing the last code block (most recent attempt)
+        code = code_blocks[-1]
+        logger.debug(f"Turn {turn + 1}: Executing code block")
+        
+        success, output, attempts = execute_code_with_retry(code)
+        
+        if success and output:
+            answer = extract_answer_from_code_output(output)
+            if answer is not None:
+                logger.info(f"Multi-turn code execution: Got answer {answer} on turn {turn + 1}")
+                return answer, all_text, turn + 1
+            else:
+                # Output but no extractable answer - let model try again
+                logger.debug(f"Turn {turn + 1}: Code ran but no integer answer in output: {output[:100]}")
+                
+                if turn < MAX_CODE_TURNS - 1:
+                    # Ask model to interpret or fix
+                    continuation_prompt = build_continuation_prompt_fn(
+                        problem_latex,
+                        code,
+                        output,
+                        None  # No error
+                    )
+                    current_text = generate_fn(continuation_prompt)
+                    all_text += "\n\n" + current_text
+        else:
+            # Code failed - give model the error to fix
+            error_msg = output  # output contains error when success=False
+            logger.debug(f"Turn {turn + 1}: Code failed: {error_msg[:100]}")
+            
+            if turn < MAX_CODE_TURNS - 1:
+                # Ask model to fix the error
+                continuation_prompt = build_continuation_prompt_fn(
+                    problem_latex,
+                    code,
+                    None,
+                    error_msg
+                )
+                current_text = generate_fn(continuation_prompt)
+                all_text += "\n\n" + current_text
+    
+    # Exhausted turns, try to extract any answer from accumulated text
+    logger.debug(f"Multi-turn exhausted after {MAX_CODE_TURNS} turns, trying final extraction")
+    final_answer = execute_and_extract(all_text)
+    return final_answer, all_text, MAX_CODE_TURNS
+
+
+def build_code_continuation_prompt(
+    problem_latex: str,
+    code: str,
+    output: Optional[str],
+    error: Optional[str]
+) -> str:
+    """
+    Build a prompt to continue code execution after seeing output/error.
+    
+    Args:
+        problem_latex: Original problem
+        code: Code that was executed
+        output: stdout from execution (if successful)
+        error: Error message (if failed)
+        
+    Returns:
+        Prompt for model to continue
+    """
+    if error:
+        return f"""The following code produced an error:
+
+```python
+{code}
+```
+
+Error:
+{error}
+
+Please fix the code and try again. Make sure to print the final integer answer.
+
+```python"""
+    elif output:
+        return f"""The code executed and produced this output:
+{output}
+
+This doesn't seem to be a clear integer answer. Please analyze this output and either:
+1. Extract the final answer and print just the integer, or
+2. Write corrected code that computes and prints the final integer answer.
+
+The answer should be a non-negative integer.
+
+```python"""
+    else:
+        return """The code executed but produced no output. Please fix the code to print the final integer answer.
+
+```python"""
