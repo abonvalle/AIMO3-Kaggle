@@ -30,7 +30,7 @@ MODEL_BACKEND = os.getenv("MODEL_BACKEND", "gguf")
 N_CTX = 8192
 N_GPU_LAYERS = -1  # -1 = all layers on GPU (Metal on Mac)
 
-MAX_NEW_TOKENS = 4096
+MAX_NEW_TOKENS = 8192
 DEFAULT_ANSWER = 0
 
 # -----------------------------------------------------------------------------

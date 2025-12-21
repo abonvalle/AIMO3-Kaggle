@@ -85,6 +85,35 @@ Notes:
 - For `REMOTE_API_STYLE=chat`, the code calls `POST {REMOTE_BASE_URL}/chat/completions`.
 - For `REMOTE_API_STYLE=completions`, it calls `POST {REMOTE_BASE_URL}/completions`.
 
+## 🪵 Logging
+
+The project uses Python logging for progress/debug output.
+
+- Logs print to stdout.
+- Logs also write to `logs/app.log` by default.
+
+Environment variables:
+
+```bash
+LOG_LEVEL=INFO
+LOG_TO_FILE=true
+LOG_DIR=logs
+LOG_FILE=app.log
+```
+
+When running local evaluation with `save_traces=True`, each per-problem trace JSON also includes an `info_logs` field containing captured `INFO` logs for that solve.
+
+## 📚 Training Data Export
+
+When running local evaluation, correct solves are also exported as JSONL under:
+
+- `training_data/correct_attempts.jsonl`
+
+Each JSONL line contains the problem text, expected/predicted answers, and a subset of attempts that produced the correct final answer (preferably code-backed or boxed), for later fine-tuning.
+
+Notes:
+- This export can be enabled even when `save_traces=False` (it will still run the trace-enabled solver to collect attempt texts, but won’t write per-problem trace JSON files).
+
 ## 📦 Dependencies
 
 - **numpy** - Numerical computing

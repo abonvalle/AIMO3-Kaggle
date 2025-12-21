@@ -8,7 +8,8 @@ from datetime import datetime
 
 from src.data import split_train_validation
 from src.solver import solve_math_problem, solve_math_problem_with_traces
-from src.logger import get_logger
+from src.logger import get_logger, capture_log_records
+from src.training_data import export_correct_attempts_jsonl
 
 logger = get_logger(__name__)
 
@@ -20,7 +21,9 @@ def save_thinking_trace(
     expected_answer: int,
     predicted_answer: int,
     all_metadata: list[dict],
-    is_correct: bool
+    is_correct: bool,
+    info_logs: list[dict] | None = None,
+    run_metadata: dict | None = None,
 ) -> str:
     """
     Save the thinking trace for a problem to a JSON file.
@@ -47,7 +50,9 @@ def save_thinking_trace(
         "predicted_answer": predicted_answer,
         "is_correct": is_correct,
         "num_attempts": len(all_metadata),
-        "attempts": []
+        "attempts": [],
+        "info_logs": info_logs or [],
+        "run_metadata": run_metadata or {},
     }
     
     # Add each attempt's trace
@@ -83,7 +88,8 @@ def test_locally(
     num_samples: int = 5,
     val_size: float = 0.2,
     save_traces: bool = False,
-    traces_dir: str = None
+    traces_dir: str = None,
+    export_training_data: bool = True,
 ) -> None:
     """
     Test solution locally without sending to Kaggle.
@@ -122,12 +128,20 @@ def test_locally(
         
         logger.info(f"Test {idx + 1}/{total}: Problem {problem_id}")
         
-        if save_traces:
-            # Use the version that returns traces
-            predicted_answer, all_metadata = solve_math_problem_with_traces(problem_text)
+        info_logs = None
+        all_metadata = None
+
+        # If we need attempt texts (for traces or training export), run the trace-enabled solver.
+        if save_traces or export_training_data:
+            if save_traces:
+                # Capture INFO logs from all modules for inclusion in the per-problem trace.
+                with capture_log_records() as captured:
+                    predicted_answer, all_metadata = solve_math_problem_with_traces(problem_text)
+                info_logs = captured
+            else:
+                predicted_answer, all_metadata = solve_math_problem_with_traces(problem_text)
         else:
             predicted_answer = solve_math_problem(problem_text)
-            all_metadata = None
         
         is_correct = predicted_answer == expected_answer
         correct += is_correct
@@ -146,7 +160,23 @@ def test_locally(
                 expected_answer=expected_answer,
                 predicted_answer=predicted_answer,
                 all_metadata=all_metadata,
-                is_correct=is_correct
+                is_correct=is_correct,
+                info_logs=info_logs,
+                run_metadata={
+                    "mode": "local_test",
+                    "idx": idx,
+                    "total": total,
+                },
+            )
+
+        # Save correct problems/attempts for later fine-tuning.
+        if export_training_data and all_metadata is not None:
+            export_correct_attempts_jsonl(
+                problem_id=str(problem_id),
+                problem=problem_text,
+                expected_answer=expected_answer,
+                predicted_answer=predicted_answer,
+                attempts=all_metadata,
             )
     
     accuracy = (correct / total) * 100

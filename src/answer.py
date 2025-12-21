@@ -156,13 +156,13 @@ def extract_final_answer_statement(text: str) -> Optional[int]:
     """
     # Common patterns for stating final answers
     patterns = [
-        r"[Ff]inal [Aa]nswer[:\s]+(-?\d+)",
-        r"[Aa]nswer[:\s]+(-?\d+)",
-        r"[Aa]nswer is[:\s]+(-?\d+)",
-        r"[Tt]he answer is[:\s]+(-?\d+)",
-        r"[Tt]herefore[,\s]+(?:the answer is[:\s]+)?(-?\d+)",
-        r"[Hh]ence[,\s]+(?:the answer is[:\s]+)?(-?\d+)",
-        r"= (-?\d+)\s*$",  # Ends with = number
+        r"[Ff]inal [Aa]nswer[:\s]+(-?\d+)\s*[\.)\]]?\s*$",
+        r"[Aa]nswer[:\s]+(-?\d+)\s*[\.)\]]?\s*$",
+        r"[Aa]nswer is[:\s]+(-?\d+)\s*[\.)\]]?\s*$",
+        r"[Tt]he answer is[:\s]+(-?\d+)\s*[\.)\]]?\s*$",
+        r"[Tt]herefore[,\s]+(?:the answer is[:\s]+)?(-?\d+)\s*[\.)\]]?\s*$",
+        r"[Hh]ence[,\s]+(?:the answer is[:\s]+)?(-?\d+)\s*[\.)\]]?\s*$",
+        r"=\s*(-?\d+)\s*[\.)\]]?\s*$",  # Ends with = number
     ]
     
     for pattern in patterns:
@@ -211,6 +211,30 @@ def extract_last_number(text: str) -> Optional[int]:
     if candidates:
         return int(candidates[-1][2])
     
+    return None
+
+
+def extract_final_line_integer(text: str) -> Optional[int]:
+    """Extract an integer only if it appears as the entire last non-empty line.
+
+    This is intentionally strict to avoid treating unfinished reasoning (e.g.
+    "... when 3") as a final answer.
+    """
+    if not text:
+        return None
+
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None
+
+    last = lines[-1]
+
+    # Allow benign trailing punctuation.
+    last = re.sub(r"[\s\.)\]]+$", "", last)
+    last = re.sub(r"^[\s\[(]+", "", last)
+
+    if re.fullmatch(r"-?\d+", last):
+        return int(last)
     return None
 
 
@@ -263,14 +287,14 @@ def extract_answer(text: str, problem: str = "") -> Optional[int]:
     1. \\boxed{} notation (most reliable)
     2. Modular arithmetic expressions (if problem asks for remainder)
     3. Explicit "final answer" statements
-    4. Last integer in text (fallback)
+    4. Integer-only last line (strict fallback)
     
     Args:
         text: Model output text
         problem: Original problem text (for detecting modulo requirements)
         
     Returns:
-        Extracted integer answer, or None if the input is empty, or DEFAULT_ANSWER if not found
+        Extracted integer answer, or None if the input is empty or no confident answer is found
     """
     if not text or not str(text).strip():
         return None
@@ -296,12 +320,13 @@ def extract_answer(text: str, problem: str = "") -> Optional[int]:
     if answer is not None:
         return answer
     
-    # Strategy 4: Fall back to last number in text
-    answer = extract_last_number(cleaned)
+    # Strategy 4: Strict fallback — only accept if the last non-empty line is a bare integer.
+    # This prevents unfinished generations from contributing incidental digits to voting.
+    answer = extract_final_line_integer(cleaned)
     if answer is not None:
         return answer
-    
-    return DEFAULT_ANSWER
+
+    return None
 
 
 def normalize_answer(answer: int, problem: str) -> int:
