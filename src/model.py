@@ -13,6 +13,15 @@ from src.config import (
     MAX_NEW_TOKENS,
     N_CTX,
     N_GPU_LAYERS,
+    REMOTE_BASE_URL,
+    REMOTE_API_KEY,
+    REMOTE_MODEL,
+    REMOTE_API_STYLE,
+    REMOTE_TIMEOUT,
+    REMOTE_VERIFY_SSL,
+    REMOTE_API_KEY_HEADER,
+    REMOTE_API_KEY_PREFIX,
+    REMOTE_DEBUG,
 )
 from src.logger import get_logger
 
@@ -67,6 +76,34 @@ class GGUFTokenizerWrapper:
         """Decode tokens to text."""
         if isinstance(tokens, list):
             return self.llm.detokenize(tokens).decode('utf-8')
+        return str(tokens)
+
+
+class RemoteModelWrapper:
+    """Lightweight wrapper for a remote inference endpoint."""
+
+    def __init__(self):
+        self.base_url = (REMOTE_BASE_URL or "").rstrip("/")
+        self.api_key = REMOTE_API_KEY or ""
+        self.model = REMOTE_MODEL or MODEL_NAME
+        self.api_style = (REMOTE_API_STYLE or "chat").lower()
+        self.timeout = float(REMOTE_TIMEOUT)
+        self.verify_ssl = bool(REMOTE_VERIFY_SSL)
+
+    @property
+    def device(self) -> str:
+        return "remote"
+
+
+class RemoteTokenizerWrapper:
+    """Dummy tokenizer to keep solver code happy for cached loading."""
+
+    eos_token_id = 0
+
+    def __call__(self, text, return_tensors=None, **kwargs):
+        return {"input_ids": []}
+
+    def decode(self, tokens, skip_special_tokens=True):
         return str(tokens)
 
 
@@ -134,7 +171,12 @@ def get_model_and_tokenizer() -> Tuple[Any, Any]:
     global _model, _tokenizer
     
     if _model is None or _tokenizer is None:
-        if MODEL_BACKEND == "gguf":
+        if MODEL_BACKEND == "remote":
+            if not REMOTE_BASE_URL:
+                raise ValueError("MODEL_BACKEND=remote but REMOTE_BASE_URL is not set")
+            _model = RemoteModelWrapper()
+            _tokenizer = RemoteTokenizerWrapper()
+        elif MODEL_BACKEND == "gguf":
             llm = _load_gguf_model()
             _model = GGUFModelWrapper(llm)
             _tokenizer = GGUFTokenizerWrapper(llm)
@@ -147,6 +189,136 @@ def get_model_and_tokenizer() -> Tuple[Any, Any]:
 def is_gguf_backend() -> bool:
     """Check if using GGUF backend."""
     return MODEL_BACKEND == "gguf"
+
+
+def is_remote_backend() -> bool:
+    """Check if using remote HTTP backend."""
+    return MODEL_BACKEND == "remote"
+
+
+def generate_remote(
+    model: RemoteModelWrapper,
+    prompt: str,
+    max_tokens: int = MAX_NEW_TOKENS,
+    temperature: float = 0.0,
+    stop: list | None = None,
+) -> str:
+    """Generate text via an OpenAI-compatible HTTP endpoint.
+
+    Supports two common styles:
+    - chat: POST {base_url}/chat/completions
+    - completions: POST {base_url}/completions
+
+    REMOTE_BASE_URL should typically be like: https://host/v1
+    """
+    import requests
+
+    if not model.base_url:
+        raise ValueError("Remote model base_url is empty")
+
+    headers = {"Content-Type": "application/json"}
+    if model.api_key:
+        # Default matches OpenAI: Authorization: Bearer <key>
+        # Some providers require X-API-Key or other header names.
+        headers[REMOTE_API_KEY_HEADER] = f"{REMOTE_API_KEY_PREFIX}{model.api_key}" if REMOTE_API_KEY_PREFIX is not None else model.api_key
+
+    stop = stop or ["```output", "```\nOutput"]
+
+    if model.api_style == "completions":
+        url = f"{model.base_url}/completions"
+        payload = {
+            "model": model.model,
+            "prompt": prompt,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stop": stop,
+            "stream": False,
+        }
+    else:
+        # default: chat
+        url = f"{model.base_url}/chat/completions"
+        payload = {
+            "model": model.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stop": stop,
+            "stream": False,
+        }
+
+    resp = requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=model.timeout,
+        verify=model.verify_ssl,
+    )
+    if REMOTE_DEBUG:
+        logger.info(
+            f"Remote inference HTTP {resp.status_code} from {url} (model={model.model}, prompt_chars={len(prompt)}, max_tokens={int(max_tokens)})"
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Remote inference error {resp.status_code}: {resp.text[:500]}")
+
+    # Parse JSON and extract text in a robust way.
+    try:
+        data = resp.json()
+    except Exception as e:
+        raise RuntimeError(f"Remote inference returned non-JSON body: {resp.text[:300]}") from e
+
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"Remote inference returned error object: {str(data.get('error'))[:500]}")
+
+    choices = None
+    if isinstance(data, dict):
+        choices = data.get("choices")
+
+    if not choices or not isinstance(choices, list):
+        raise RuntimeError(
+            "Remote inference response missing 'choices'. "
+            f"Top-level keys={list(data.keys()) if isinstance(data, dict) else type(data)}; body={str(data)[:500]}"
+        )
+
+    first = choices[0] if choices else {}
+    text_out = ""
+
+    # Common OpenAI-compatible variants
+    if isinstance(first, dict):
+        # chat
+        msg = first.get("message")
+        if isinstance(msg, dict):
+            # Standard OpenAI-compatible
+            if isinstance(msg.get("content"), str):
+                text_out = msg.get("content") or ""
+
+            # Scaleway / some providers: reasoning-only field with content=null
+            if not text_out and isinstance(msg.get("reasoning"), str):
+                text_out = msg.get("reasoning") or ""
+
+            # Some providers nest refusal text
+            if not text_out and isinstance(msg.get("refusal"), str):
+                text_out = msg.get("refusal") or ""
+
+        # some servers return 'text' even for chat
+        if not text_out and isinstance(first.get("text"), str):
+            text_out = first.get("text") or ""
+
+        # streaming-like shape (even when stream=false on some proxies)
+        delta = first.get("delta")
+        if not text_out and isinstance(delta, dict):
+            if isinstance(delta.get("content"), str):
+                text_out = delta.get("content") or ""
+            if not text_out and isinstance(delta.get("reasoning"), str):
+                text_out = delta.get("reasoning") or ""
+
+    text_out = (text_out or "").strip("\ufeff")
+    if not text_out.strip():
+        raise RuntimeError(
+            "Remote inference returned an empty completion. "
+            f"choice_keys={list(first.keys()) if isinstance(first, dict) else type(first)}; body={str(data)[:500]}"
+        )
+
+    return text_out
 
 
 def generate_gguf(

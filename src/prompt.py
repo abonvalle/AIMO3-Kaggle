@@ -365,6 +365,13 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
     if "/" in cleaned_problem or "\\frac" in cleaned_problem:
         extra_math_instruction = "\nWhen using Python, prefer exact arithmetic (fractions.Fraction or sympy.Rational) instead of floats.\n"
 
+    runtime_instruction = (
+        "\nWhen you write Python, keep it fast (ideally <5 seconds). "
+        "Avoid brute-force loops over millions of cases and avoid heavy SymPy operations "
+        "like factoring huge integers or solving large symbolic systems unless the inputs are tiny. "
+        "Use modular arithmetic helpers (e.g., pow(a,b,mod)), valuations, and math identities.\n"
+    )
+
     return f"""Solve this math problem. Use Python code to help with calculations when needed.
 
 {example}{retrieval_section}Now solve this problem:
@@ -373,6 +380,7 @@ Problem:
 {cleaned_problem}
 {hint_section}
 Please solve this problem step by step. You can write Python code using sympy to help verify your calculations.{extra_math_instruction}Put your final integer answer in \\boxed{{}}.
+{runtime_instruction}
 
 Solution:"""
 
@@ -563,7 +571,7 @@ Proposed Answer: {proposed_answer}
 
 Your task:
 1. Check if the proposed answer {proposed_answer} is correct by solving the problem independently
-2. Use Python code with sympy to verify calculations
+2. Use Python code with sympy to verify calculations (keep code fast; avoid heavy factoring / huge loops)
 3. If you find the answer is CORRECT, confirm it
 4. If you find the answer is WRONG, provide the correct answer with full justification
 
@@ -695,6 +703,8 @@ Perform a systematic verification by following these steps:
 **Step 2: Independent Solution Attempt**
 - Solve the problem from scratch using a different approach if possible
 - Use Python/sympy code to verify calculations:
+
+    IMPORTANT: keep any code fast (<5 seconds). Prefer modular arithmetic (pow(a,b,mod)) and small sanity checks.
 
 ```python
 from sympy import *

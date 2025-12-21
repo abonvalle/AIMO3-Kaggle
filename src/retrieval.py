@@ -14,6 +14,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import hashlib
+from pathlib import Path
+
 import pandas as pd
 
 from src.logger import get_logger
@@ -33,6 +36,16 @@ _tfidf_vectorizer = None
 _tfidf_matrix = None
 _reference_df: Optional[pd.DataFrame] = None
 _reference_path: Optional[str] = None
+
+
+def _cache_key_for_reference(reference_csv_path: str) -> str:
+    p = Path(reference_csv_path)
+    try:
+        stat = p.stat()
+        stamp = f"{p.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    except Exception:
+        stamp = str(p)
+    return hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
 
 
 def _load_reference_df(reference_csv_path: str) -> pd.DataFrame:
@@ -59,6 +72,27 @@ def _ensure_tfidf_index(reference_csv_path: str) -> None:
     if _reference_df is not None and _reference_path == reference_csv_path and _tfidf_matrix is not None:
         return
 
+    cache_dir = Path(".cache") / "retrieval"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = _cache_key_for_reference(reference_csv_path)
+    cache_file = cache_dir / f"tfidf_{cache_key}.joblib"
+
+    # Best-effort disk cache (joblib comes with scikit-learn).
+    try:
+        import joblib
+
+        if cache_file.exists():
+            payload = joblib.load(cache_file)
+            _reference_df = payload["df"]
+            _reference_path = reference_csv_path
+            _tfidf_vectorizer = payload["vectorizer"]
+            _tfidf_matrix = payload["matrix"]
+            logger.info(f"Loaded TF-IDF retrieval index cache: {cache_file}")
+            return
+    except Exception:
+        # If anything goes wrong, fall back to rebuilding.
+        pass
+
     logger.info(f"Building TF-IDF retrieval index from {reference_csv_path}")
     df = _load_reference_df(reference_csv_path)
 
@@ -77,6 +111,14 @@ def _ensure_tfidf_index(reference_csv_path: str) -> None:
     _reference_path = reference_csv_path
     _tfidf_vectorizer = vectorizer
     _tfidf_matrix = matrix
+
+    try:
+        import joblib
+
+        joblib.dump({"df": df, "vectorizer": vectorizer, "matrix": matrix}, cache_file)
+        logger.info(f"Saved TF-IDF retrieval index cache: {cache_file}")
+    except Exception:
+        pass
 
 
 def retrieve_similar_problems(

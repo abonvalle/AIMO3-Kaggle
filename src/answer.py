@@ -9,6 +9,37 @@ from typing import Optional, Tuple
 from src.config import DEFAULT_ANSWER
 
 
+def _strip_code_blocks(text: str) -> str:
+    """Remove fenced code blocks from text to avoid extracting numbers from code."""
+    if not text:
+        return text
+    # Remove ```...``` blocks (any language)
+    return re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+
+
+def _strip_retrieval_and_examples(text: str) -> str:
+    """Remove common retrieval/example sections that often contain unrelated numbers."""
+    if not text:
+        return text
+
+    # Cut off any appended retrieval / example dumps.
+    # These markers show up in the logs and frequently pollute extraction.
+    markers = [
+        "Similar problem",
+        "Example Problem",
+        "---\n\nSimilar problem",
+    ]
+    lower = text.lower()
+    cut_idx = None
+    for m in markers:
+        i = lower.find(m.lower())
+        if i != -1:
+            cut_idx = i if cut_idx is None else min(cut_idx, i)
+    if cut_idx is not None:
+        return text[:cut_idx]
+    return text
+
+
 def extract_boxed_answer(text: str) -> Optional[int]:
     """
     Extract answer from \\boxed{} notation.
@@ -152,11 +183,33 @@ def extract_last_number(text: str) -> Optional[int]:
     Returns:
         Last integer if found, None otherwise
     """
-    # Find all integers (not part of larger numbers like dates)
-    numbers = re.findall(r'(?<![.\d])(-?\d+)(?![.\d])', text)
-    
-    if numbers:
-        return int(numbers[-1])
+    if not text:
+        return None
+
+    # Prefer numbers appearing at the end of the response (where final answers live).
+    # This avoids grabbing constants from the problem statement (e.g., 10^5).
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    tail = "\n".join(lines[-8:]) if lines else text
+
+    # Find all integer tokens with spans so we can filter exponent artifacts.
+    candidates: list[tuple[int, int, str]] = []
+    for m in re.finditer(r"-?\d+", tail):
+        s, e = m.start(), m.end()
+        tok = m.group(0)
+        before1 = tail[s - 1] if s - 1 >= 0 else ""
+        before2 = tail[s - 2:s] if s - 2 >= 0 else ""
+
+        # Skip exponent pieces like 10^5, 2^20, 10**5, 10^{5}
+        if before1 == "^" or before2 == "**":
+            continue
+        # Skip LaTeX exponent body: ...^{5}
+        if before1 == "{" and "^" in tail[max(0, s - 4):s]:
+            continue
+
+        candidates.append((s, e, tok))
+
+    if candidates:
+        return int(candidates[-1][2])
     
     return None
 
@@ -217,32 +270,34 @@ def extract_answer(text: str, problem: str = "") -> Optional[int]:
         problem: Original problem text (for detecting modulo requirements)
         
     Returns:
-        Extracted integer answer or DEFAULT_ANSWER if not found
+        Extracted integer answer, or None if the input is empty, or DEFAULT_ANSWER if not found
     """
+    if not text or not str(text).strip():
+        return None
+
+    # Pre-clean text to reduce false positives from code/retrieval artifacts.
+    cleaned = _strip_retrieval_and_examples(text)
+    cleaned = _strip_code_blocks(cleaned)
+
     # Strategy 1: Look for boxed answers (most reliable)
-    answer = extract_boxed_answer(text)
+    answer = extract_boxed_answer(cleaned)
     if answer is not None:
         return answer
     
-    # Strategy 2: Check for modular arithmetic if problem requires it
+    # Strategy 2: Only do modular extraction if the problem explicitly asks for it.
     modulo = detect_modulo_in_problem(problem) if problem else None
     if modulo:
-        mod_answer = extract_modular_answer(text, modulo)
+        mod_answer = extract_modular_answer(cleaned, modulo)
         if mod_answer is not None:
             return mod_answer
     
-    # Also try general modular extraction
-    mod_answer = extract_modular_answer(text)
-    if mod_answer is not None:
-        return mod_answer
-    
     # Strategy 3: Look for final answer statements
-    answer = extract_final_answer_statement(text)
+    answer = extract_final_answer_statement(cleaned)
     if answer is not None:
         return answer
     
     # Strategy 4: Fall back to last number in text
-    answer = extract_last_number(text)
+    answer = extract_last_number(cleaned)
     if answer is not None:
         return answer
     

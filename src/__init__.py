@@ -15,7 +15,7 @@ from src.config import (
     CODE_MAX_RETRIES,
     ENABLE_CODE_RETRY,
 )
-from src.model import get_model_and_tokenizer, is_gguf_backend, generate_gguf
+from src.model import get_model_and_tokenizer, is_gguf_backend, is_remote_backend, generate_gguf, generate_remote
 from src.solver import (
     solve_math_problem,
     solve_single_attempt,
@@ -73,7 +73,9 @@ __all__ = [
     # Model
     "get_model_and_tokenizer",
     "is_gguf_backend",
+    "is_remote_backend",
     "generate_gguf",
+    "generate_remote",
     # Solver
     "solve_math_problem",
     "solve_single_attempt",

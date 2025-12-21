@@ -23,14 +23,14 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 MODEL_NAME = "bartowski/NuminaMath-7B-TIR-GGUF"
 MODEL_FILE = "NuminaMath-7B-TIR-Q4_K_M.gguf"  # ~4.4GB, good quality/size balance
 
-# Model backend: "gguf" for llama-cpp-python, "transformers" for HF
-MODEL_BACKEND = "gguf"
+# Model backend: "gguf" for llama-cpp-python, "transformers" for HF, "remote" for HTTP inference
+MODEL_BACKEND = os.getenv("MODEL_BACKEND", "gguf")
 
 # Context length for GGUF models
 N_CTX = 8192
 N_GPU_LAYERS = -1  # -1 = all layers on GPU (Metal on Mac)
 
-MAX_NEW_TOKENS = 2048
+MAX_NEW_TOKENS = 4096
 DEFAULT_ANSWER = 0
 
 # -----------------------------------------------------------------------------
@@ -120,3 +120,27 @@ ENABLE_AUTO_MODULO = True
 # Hugging Face Token
 # -----------------------------------------------------------------------------
 HF_TOKEN = os.getenv("HF_TOKEN", None)
+
+# -----------------------------------------------------------------------------
+# Remote Model Configuration (e.g., Scaleway hosted inference)
+# -----------------------------------------------------------------------------
+# This expects an OpenAI-compatible API (commonly provided by vLLM/TGI) at BASE_URL.
+# Example:
+#   export MODEL_BACKEND=remote
+#   export REMOTE_BASE_URL=https://<your-host>/v1
+#   export REMOTE_MODEL=<served-model-name>
+#   export REMOTE_API_KEY=<optional>
+REMOTE_BASE_URL = os.getenv("REMOTE_BASE_URL", "").rstrip("/")
+REMOTE_API_KEY = os.getenv("REMOTE_API_KEY", "")
+REMOTE_MODEL = os.getenv("REMOTE_MODEL", MODEL_NAME)
+# "chat" -> POST {base}/chat/completions, "completions" -> POST {base}/completions
+REMOTE_API_STYLE = os.getenv("REMOTE_API_STYLE", "chat").lower()
+REMOTE_TIMEOUT = float(os.getenv("REMOTE_TIMEOUT", "120"))
+REMOTE_VERIFY_SSL = os.getenv("REMOTE_VERIFY_SSL", "true").lower() in {"1", "true", "yes", "y"}
+
+# Auth/header customization for hosted providers that don't use Authorization: Bearer
+REMOTE_API_KEY_HEADER = os.getenv("REMOTE_API_KEY_HEADER", "Authorization")
+REMOTE_API_KEY_PREFIX = os.getenv("REMOTE_API_KEY_PREFIX", "Bearer ")
+
+# If true, logs URL + status + response schema hints (never logs full prompt).
+REMOTE_DEBUG = os.getenv("REMOTE_DEBUG", "false").lower() in {"1", "true", "yes", "y"}

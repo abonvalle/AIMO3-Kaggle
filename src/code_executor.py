@@ -15,6 +15,60 @@ from src.logger import get_logger
 
 logger = get_logger(__name__)
 
+
+def _is_likely_slow_code(code: str) -> bool:
+    """Heuristic guardrail to avoid executing code that is very likely to time out.
+
+    The goal is to reduce repeated 60s timeouts (which poison multi-attempt voting)
+    by nudging the model to produce a more efficient approach.
+    """
+    if not code:
+        return False
+
+    code_l = code.lower()
+
+    # Extremely long snippets tend to be exploratory notebooks / brute force.
+    if len(code) > 8000:
+        return True
+
+    # Infinite loops.
+    if "while true" in code_l:
+        return True
+
+    # Very large explicit loops.
+    for m in re.finditer(r"range\(\s*(\d{7,})\s*\)", code_l):
+        try:
+            if int(m.group(1)) >= 2_000_000:
+                return True
+        except Exception:
+            pass
+
+    # Common SymPy operations that can explode.
+    slow_syms = [
+        "factorint(",
+        "factor(",
+        "primefactors(",
+        "isprime(",
+        "nextprime(",
+        "prevprime(",
+        "primerange(",
+        "totient(",
+        "continued_fraction(",
+        "nsimplify(",
+        "solve(",
+        "diophantine(",
+        "groebner(",
+        "factorial(",
+    ]
+    if any(s in code_l for s in slow_syms):
+        # If it also contains huge integer literals or huge powers, it's very likely slow.
+        if re.search(r"\b\d{12,}\b", code_l):
+            return True
+        if re.search(r"\*\*\s*\d{6,}", code_l):
+            return True
+
+    return False
+
 # Safe imports to prepend to executed code
 SAFE_IMPORTS = """
 import math
@@ -164,21 +218,32 @@ def extract_code_blocks(text: str) -> list[str]:
     Returns:
         List of extracted code strings
     """
-    # Match ```python ... ``` blocks
-    pattern = r'```python\n(.*?)```'
-    blocks = re.findall(pattern, text, re.DOTALL)
-    
-    # Also match ```py ... ``` blocks
-    pattern_py = r'```py\n(.*?)```'
-    blocks.extend(re.findall(pattern_py, text, re.DOTALL))
-    
-    # Also match generic ``` ... ``` that looks like Python
-    pattern_generic = r'```\n(.*?)```'
-    for block in re.findall(pattern_generic, text, re.DOTALL):
-        # Check if it looks like Python code
-        if any(kw in block for kw in ['import ', 'def ', 'print(', 'for ', 'while ', '=']):
-            blocks.append(block)
-    
+    if not text:
+        return []
+
+    # Unified fenced-block matcher with optional language tag.
+    fence = re.compile(r"```(?P<lang>python|py)?\r?\n(?P<code>.*?)```", re.DOTALL | re.IGNORECASE)
+
+    blocks: list[str] = []
+    for m in fence.finditer(text):
+        code = (m.group("code") or "").strip("\n")
+        if not code.strip():
+            continue
+
+        # Skip blocks that are part of appended examples/retrieval.
+        start = m.start()
+        ctx = text[max(0, start - 300):start].lower()
+        if "example problem" in ctx or "similar problem" in ctx:
+            continue
+
+        # If language is unspecified, only keep blocks that look like Python.
+        lang = (m.group("lang") or "").lower()
+        if not lang:
+            if not any(kw in code for kw in ["import ", "def ", "print(", "for ", "while ", "=", "from "]):
+                continue
+
+        blocks.append(code)
+
     return blocks
 
 
@@ -255,6 +320,15 @@ def execute_code_with_retry(
     Returns:
         Tuple of (success: bool, output: str, attempts: int)
     """
+    if _is_likely_slow_code(code):
+        msg = (
+            "Error: Code rejected as likely too slow for the execution budget. "
+            "Rewrite using a faster method (avoid huge loops / heavy SymPy factoring/solving). "
+            "Prefer modular arithmetic (pow(a,b,mod)), number-theory formulas, and small sanity checks."
+        )
+        logger.info("Skipping execution: detected likely slow code")
+        return False, msg, 1
+
     if max_retries is None:
         max_retries = CODE_MAX_RETRIES if ENABLE_CODE_RETRY else 0
     
@@ -302,22 +376,25 @@ def extract_answer_from_code_output(output: str) -> Optional[int]:
     if not output:
         return None
     
-    # Look for the last line that contains a number
-    lines = output.strip().split('\n')
-    
-    for line in reversed(lines):
-        line = line.strip()
-        
-        # Try to parse as integer directly
-        try:
-            return int(line)
-        except ValueError:
-            pass
-        
-        # Try to find integer in the line
-        numbers = re.findall(r'(-?\d+)', line)
-        if numbers:
-            return int(numbers[-1])
+    # Prefer explicit markers if present.
+    marker_patterns = [
+        r"FINAL_ANSWER\s*[:=]\s*(-?\d+)",
+        r"FINAL\s*[:=]\s*(-?\d+)",
+        r"ANSWER\s*[:=]\s*(-?\d+)",
+    ]
+    for pat in marker_patterns:
+        matches = re.findall(pat, output, flags=re.IGNORECASE)
+        if matches:
+            return int(matches[-1])
+
+    # Otherwise, require the LAST non-empty line to be a clean integer.
+    lines = [ln.strip() for ln in output.strip().split("\n") if ln.strip()]
+    if not lines:
+        return None
+
+    last = lines[-1]
+    if re.fullmatch(r"-?\d+", last):
+        return int(last)
     
     return None
 
@@ -447,9 +524,11 @@ def execute_and_extract_multi_turn(
                 all_text += "\n\n" + current_text
     
     # Exhausted turns, try to extract any answer from accumulated text
-    logger.debug(f"Multi-turn exhausted after {MAX_CODE_TURNS} turns, trying final extraction")
-    final_answer = execute_and_extract(all_text)
-    return final_answer, all_text, MAX_CODE_TURNS
+    # IMPORTANT: don't re-execute all accumulated code here.
+    # Re-running tends to duplicate timeouts and adds noise; the caller can still
+    # fall back to text-based extraction from `all_text`.
+    logger.debug(f"Multi-turn exhausted after {MAX_CODE_TURNS} turns; returning no code answer")
+    return None, all_text, MAX_CODE_TURNS
 
 
 def build_code_continuation_prompt(

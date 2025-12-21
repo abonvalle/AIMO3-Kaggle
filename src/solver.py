@@ -17,7 +17,7 @@ from src.config import (
     ENABLE_EARLY_STOPPING, EARLY_STOPPING_THRESHOLD, EARLY_STOPPING_MIN_ATTEMPTS,
     ENABLE_MULTI_TURN_CODE
 )
-from src.model import get_model_and_tokenizer, is_gguf_backend, generate_gguf
+from src.model import get_model_and_tokenizer, is_gguf_backend, is_remote_backend, generate_gguf, generate_remote
 from src.answer import extract_answer, extract_boxed_answer
 from src.voting import majority_vote, weighted_majority_vote
 from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification, build_prompt_self_consistency_check
@@ -113,7 +113,11 @@ def get_num_attempts_for_difficulty(difficulty: str) -> int:
         return MEDIUM_PROBLEM_ATTEMPTS
 
 
-def check_early_stopping(answers: list, min_attempts: int = EARLY_STOPPING_MIN_ATTEMPTS) -> tuple[bool, float]:
+def check_early_stopping(
+    answers: list,
+    all_metadata: Optional[list[dict]] = None,
+    min_attempts: int = EARLY_STOPPING_MIN_ATTEMPTS,
+) -> tuple[bool, float]:
     """
     Check if we should stop early due to high agreement.
     
@@ -140,6 +144,15 @@ def check_early_stopping(answers: list, min_attempts: int = EARLY_STOPPING_MIN_A
     agreement = most_common_count / len(valid_answers)
     
     should_stop = agreement >= EARLY_STOPPING_THRESHOLD
+
+    # Guardrail: don't early-stop on pure text agreement with no strong signal.
+    # This avoids cases where all attempts converge to the same spurious number
+    # (e.g., from a heuristic extractor) while code never succeeded.
+    if should_stop and all_metadata:
+        md_slice = all_metadata[: len(answers)]
+        has_strong_signal = any(m.get("code_success") or m.get("has_boxed") for m in md_slice)
+        if not has_strong_signal:
+            return False, agreement
     
     if should_stop:
         logger.info(f"Early stopping triggered: {agreement:.0%} agreement after {len(answers)} attempts")
@@ -258,6 +271,100 @@ def _solve_single_attempt_gguf(
         
     except Exception as e:
         logger.error(f"Attempt {attempt_num}: Error - {e}")
+        return None, metadata
+
+
+def _solve_single_attempt_remote(
+    problem_latex: str,
+    model,
+    tokenizer,
+    attempt_num: int = 1,
+    use_sampling: bool = True,
+    hints: str = "",
+    custom_prompt: str = None,
+    temperature_override: float = None,
+    problem_type: str = "general",
+) -> Tuple[Optional[int], dict]:
+    """Single solution attempt using remote HTTP inference backend."""
+
+    prompt = custom_prompt if custom_prompt else build_prompt_tir(problem_latex, hints=hints, problem_type=problem_type)
+
+    if temperature_override is not None:
+        temperature = temperature_override
+    elif use_sampling:
+        temperature = get_temperature_for_attempt(attempt_num)
+    else:
+        temperature = 0.0
+
+    metadata = {
+        "attempt_num": attempt_num,
+        "code_answer": None,
+        "text_answer": None,
+        "code_success": False,
+        "code_attempted": ENABLE_CODE_EXECUTION,
+        "has_boxed": False,
+        "is_greedy": temperature == 0.0,
+        "code_text_agree": False,
+        "is_refinement": custom_prompt is not None,
+        "temperature": temperature,
+        "generated_text": "",
+        "backend": "remote",
+    }
+
+    try:
+        logger.debug(f"Attempt {attempt_num}: Remote generation with temperature={temperature}")
+
+        generated_text = generate_remote(
+            model,
+            prompt,
+            max_tokens=MAX_NEW_TOKENS,
+            temperature=temperature,
+        )
+        metadata["generated_text"] = generated_text
+
+        code_answer = None
+        code_turns = 1
+        if ENABLE_CODE_EXECUTION:
+            if ENABLE_MULTI_TURN_CODE:
+                def generate_continuation(cont_prompt: str) -> str:
+                    return generate_remote(model, cont_prompt, max_tokens=MAX_NEW_TOKENS // 2, temperature=temperature)
+
+                code_answer, updated_text, code_turns = execute_and_extract_multi_turn(
+                    generated_text,
+                    generate_continuation,
+                    build_code_continuation_prompt,
+                    problem_latex,
+                )
+
+                if updated_text:
+                    generated_text = updated_text
+                    metadata["generated_text"] = generated_text
+                if code_turns > 1:
+                    logger.info(f"Attempt {attempt_num}: Multi-turn code used {code_turns} turns")
+            else:
+                code_answer = execute_and_extract(generated_text)
+
+            if code_answer is not None:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+
+        boxed_answer = extract_boxed_answer(generated_text)
+        if boxed_answer is not None:
+            metadata["has_boxed"] = True
+
+        text_answer = extract_answer(generated_text, problem_latex)
+        metadata["text_answer"] = text_answer
+
+        if code_answer is not None and text_answer is not None:
+            metadata["code_text_agree"] = (code_answer == text_answer)
+
+        final_answer = code_answer if code_answer is not None else text_answer
+        return final_answer, metadata
+
+    except Exception as e:
+        logger.error(f"Attempt {attempt_num}: Remote backend error - {e}")
         return None, metadata
 
 
@@ -432,6 +539,10 @@ def solve_single_attempt(
     Returns:
         Tuple of (integer answer or None, metadata dict)
     """
+    if is_remote_backend():
+        return _solve_single_attempt_remote(
+            problem_latex, model, tokenizer, attempt_num, use_sampling, hints, custom_prompt, temperature_override, problem_type
+        )
     if is_gguf_backend():
         return _solve_single_attempt_gguf(
             problem_latex, model, tokenizer, attempt_num, use_sampling, hints, custom_prompt, temperature_override, problem_type
@@ -510,7 +621,7 @@ def solve_math_problem(problem_latex: str) -> int:
         logger.info(f"Attempt {i + 1} answer: {answer} (code_success={metadata['code_success']}, has_boxed={metadata['has_boxed']})")
         
         # Check for early stopping
-        should_stop, current_agreement = check_early_stopping(answers)
+        should_stop, current_agreement = check_early_stopping(answers, all_metadata=all_metadata)
         if should_stop:
             logger.info(f"Early stopping: {current_agreement:.0%} agreement reached")
             break
@@ -520,43 +631,6 @@ def solve_math_problem(problem_latex: str) -> int:
     logger.info(f"Answer agreement: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
     if agreement_info['unique_answers'] > 1:
         logger.info(f"Answer distribution: {agreement_info['distribution']}")
-
-    # Phase 1b: Dynamic budgeting (extra attempts before refinement)
-    try:
-        max_total_attempts = max(num_attempts, HARD_PROBLEM_ATTEMPTS) if ENABLE_ADAPTIVE_ATTEMPTS else num_attempts
-        if agreement_info.get('unique_answers', 0) > 1 and agreement_info.get('agreement', 0.0) < REFINEMENT_THRESHOLD:
-            remaining = max(0, max_total_attempts - len(answers))
-            extra = min(2, remaining)
-            if extra > 0:
-                logger.info(f"Low agreement after initial attempts; adding {extra} extra attempt(s) before refinement")
-                for _ in range(extra):
-                    attempt_num = len(answers) + 1
-                    temp = get_temperature_for_attempt(attempt_num)
-                    logger.info(f"Extra attempt {attempt_num} (temperature={temp})")
-                    answer, metadata = solve_single_attempt(
-                        problem_latex,
-                        model,
-                        tokenizer,
-                        attempt_num=attempt_num,
-                        use_sampling=temp > 0,
-                        hints=hints,
-                        problem_type=problem_type,
-                    )
-                    metadata["is_extension"] = True
-                    all_metadata.append(metadata)
-                    if answer is not None:
-                        answer = validate_and_fix_answer(
-                            answer,
-                            problem_latex,
-                            fallback=DEFAULT_ANSWER,
-                            problem_type=problem_type,
-                            all_attempts=answers,
-                        )
-                    answers.append(answer)
-                agreement_info = check_answer_agreement(answers)
-                logger.info(f"Agreement after extra attempts: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
-    except Exception as e:
-        logger.debug(f"Dynamic attempt budgeting skipped due to error: {e}")
 
     # Phase 1b: If agreement is still low, spend extra attempts (dynamic budgeting)
     # before moving into refinement/verification. This helps when the base
@@ -767,7 +841,12 @@ def solve_math_problem(problem_latex: str) -> int:
                     verified_answer = validate_and_fix_answer(verified_answer, problem_latex, fallback=final_answer)
                     
                     if verified_answer == final_answer:
-                        logger.info(f"Verification CONFIRMED answer: {final_answer}")
+                        if verify_metadata.get('code_success') or verify_metadata.get('has_boxed'):
+                            logger.info(f"Verification CONFIRMED answer: {final_answer}")
+                        else:
+                            logger.info(
+                                f"Verification matched {final_answer} but had low confidence (no code/boxed); treating as inconclusive"
+                            )
                     else:
                         # Verification suggests different answer - decide whether to trust it
                         # Only change if verification had high confidence indicators

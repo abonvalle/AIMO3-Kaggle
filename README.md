@@ -43,7 +43,7 @@ echo "HF_TOKEN=your_token_here" > .env
 
 ### Model Configuration
 
-The project supports two backends: **GGUF (quantized)** and **Transformers (full precision)**.
+The project supports three backends: **GGUF (quantized)**, **Transformers (full precision)**, and **Remote (HTTP inference)**.
 
 #### Option 1: Quantized GGUF (Recommended for 16GB RAM)
 This is the default configuration. Uses ~4.4GB RAM and runs on Mac M-series via Metal.
@@ -63,6 +63,27 @@ In `src/config.py`:
 MODEL_NAME = "AI-MO/NuminaMath-7B-TIR"
 MODEL_BACKEND = "transformers"
 ```
+
+#### Option 3: Remote Model (Scaleway hosted / vLLM / OpenAI-compatible)
+
+Use this if you host the model remotely (e.g., Scaleway) and expose an OpenAI-compatible API.
+
+Set environment variables (recommended via `.env`):
+
+```bash
+MODEL_BACKEND=remote
+REMOTE_BASE_URL=https://<your-host>/v1
+REMOTE_MODEL=<served-model-name>
+REMOTE_API_KEY=<optional>
+# Optional: defaults shown
+REMOTE_API_STYLE=chat           # or completions
+REMOTE_TIMEOUT=120
+REMOTE_VERIFY_SSL=true
+```
+
+Notes:
+- For `REMOTE_API_STYLE=chat`, the code calls `POST {REMOTE_BASE_URL}/chat/completions`.
+- For `REMOTE_API_STYLE=completions`, it calls `POST {REMOTE_BASE_URL}/completions`.
 
 ## 📦 Dependencies
 
