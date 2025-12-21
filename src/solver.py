@@ -180,6 +180,7 @@ def _solve_single_attempt_gguf(
         "code_answer": None,
         "text_answer": None,
         "code_success": False,
+        "code_attempted": ENABLE_CODE_EXECUTION,
         "has_boxed": False,
         "is_greedy": temperature == 0.0,
         "code_text_agree": False,
@@ -295,6 +296,7 @@ def _solve_single_attempt_transformers(
         "code_answer": None,
         "text_answer": None,
         "code_success": False,
+        "code_attempted": ENABLE_CODE_EXECUTION,
         "has_boxed": False,
         "is_greedy": temperature == 0.0,
         "code_text_agree": False,
@@ -451,7 +453,7 @@ def solve_math_problem(problem_latex: str) -> int:
     Returns:
         Integer answer to the problem
     """
-    from src.prompt import build_prompt_refinement
+    from src.prompt import build_prompt_refinement, build_prompt_critique_refine
     
     # Use cached model for efficiency
     model, tokenizer = get_cached_model_and_tokenizer()
@@ -518,6 +520,82 @@ def solve_math_problem(problem_latex: str) -> int:
     logger.info(f"Answer agreement: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
     if agreement_info['unique_answers'] > 1:
         logger.info(f"Answer distribution: {agreement_info['distribution']}")
+
+    # Phase 1b: Dynamic budgeting (extra attempts before refinement)
+    try:
+        max_total_attempts = max(num_attempts, HARD_PROBLEM_ATTEMPTS) if ENABLE_ADAPTIVE_ATTEMPTS else num_attempts
+        if agreement_info.get('unique_answers', 0) > 1 and agreement_info.get('agreement', 0.0) < REFINEMENT_THRESHOLD:
+            remaining = max(0, max_total_attempts - len(answers))
+            extra = min(2, remaining)
+            if extra > 0:
+                logger.info(f"Low agreement after initial attempts; adding {extra} extra attempt(s) before refinement")
+                for _ in range(extra):
+                    attempt_num = len(answers) + 1
+                    temp = get_temperature_for_attempt(attempt_num)
+                    logger.info(f"Extra attempt {attempt_num} (temperature={temp})")
+                    answer, metadata = solve_single_attempt(
+                        problem_latex,
+                        model,
+                        tokenizer,
+                        attempt_num=attempt_num,
+                        use_sampling=temp > 0,
+                        hints=hints,
+                        problem_type=problem_type,
+                    )
+                    metadata["is_extension"] = True
+                    all_metadata.append(metadata)
+                    if answer is not None:
+                        answer = validate_and_fix_answer(
+                            answer,
+                            problem_latex,
+                            fallback=DEFAULT_ANSWER,
+                            problem_type=problem_type,
+                            all_attempts=answers,
+                        )
+                    answers.append(answer)
+                agreement_info = check_answer_agreement(answers)
+                logger.info(f"Agreement after extra attempts: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
+    except Exception as e:
+        logger.debug(f"Dynamic attempt budgeting skipped due to error: {e}")
+
+    # Phase 1b: If agreement is still low, spend extra attempts (dynamic budgeting)
+    # before moving into refinement/verification. This helps when the base
+    # difficulty estimate is wrong or the problem is unusually tricky.
+    try:
+        max_total_attempts = max(num_attempts, HARD_PROBLEM_ATTEMPTS) if ENABLE_ADAPTIVE_ATTEMPTS else num_attempts
+        if agreement_info.get('unique_answers', 0) > 1 and agreement_info.get('agreement', 0.0) < REFINEMENT_THRESHOLD:
+            remaining = max(0, max_total_attempts - len(answers))
+            extra = min(2, remaining)
+            if extra > 0:
+                logger.info(f"Low agreement after initial attempts; adding {extra} extra attempt(s) before refinement")
+                for _ in range(extra):
+                    attempt_num = len(answers) + 1
+                    temp = get_temperature_for_attempt(attempt_num)
+                    logger.info(f"Extra attempt {attempt_num} (temperature={temp})")
+                    answer, metadata = solve_single_attempt(
+                        problem_latex,
+                        model,
+                        tokenizer,
+                        attempt_num=attempt_num,
+                        use_sampling=temp > 0,
+                        hints=hints,
+                        problem_type=problem_type,
+                    )
+                    metadata["is_extension"] = True
+                    all_metadata.append(metadata)
+                    if answer is not None:
+                        answer = validate_and_fix_answer(
+                            answer,
+                            problem_latex,
+                            fallback=DEFAULT_ANSWER,
+                            problem_type=problem_type,
+                            all_attempts=answers,
+                        )
+                    answers.append(answer)
+                agreement_info = check_answer_agreement(answers)
+                logger.info(f"Agreement after extra attempts: {agreement_info['agreement']:.0%} ({agreement_info['confidence']} confidence)")
+    except Exception as e:
+        logger.debug(f"Dynamic attempt budgeting skipped due to error: {e}")
     
     # Phase 2: Iterative refinement if agreement is low
     if (ENABLE_ITERATIVE_REFINEMENT and 
@@ -526,18 +604,66 @@ def solve_math_problem(problem_latex: str) -> int:
         
         logger.info(f"Low agreement ({agreement_info['agreement']:.0%}) - initiating iterative refinement")
         
+        def _pick_attempt_text_for_answer(target_answer: int) -> str:
+            """Pick the best prior attempt text for a given candidate answer."""
+            best_idx = None
+            best_score = -1.0
+            for idx, (ans, md) in enumerate(zip(answers, all_metadata)):
+                if ans is None or ans != target_answer:
+                    continue
+                score = 0.0
+                if md.get("code_success"):
+                    score += 3.0
+                if md.get("code_text_agree"):
+                    score += 1.0
+                if md.get("has_boxed"):
+                    score += 0.5
+                if md.get("is_greedy") or md.get("attempt_num") == 1:
+                    score += 0.2
+                txt = md.get("generated_text") or ""
+                score += min(1.0, len(txt) / 2000.0)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is None:
+                return ""
+            return all_metadata[best_idx].get("generated_text", "") or ""
+
         for refine_i in range(MAX_REFINEMENT_ATTEMPTS):
-            refine_num = NUM_ATTEMPTS + refine_i + 1
+            refine_num = len(answers) + 1
             logger.info(f"Refinement attempt {refine_i + 1}/{MAX_REFINEMENT_ATTEMPTS}")
             
             # Build refinement prompt with info about disagreement
             valid_answers = [a for a in answers if a is not None]
-            refinement_prompt = build_prompt_refinement(
-                problem_latex,
-                valid_answers,
-                agreement_info['distribution'],
-                hints=hints
-            )
+            # Prefer a critique-then-refine prompt using one concrete prior attempt
+            # for the most common candidate answer.
+            distribution = agreement_info.get('distribution', {})
+            proposed_answer = None
+            if distribution:
+                try:
+                    proposed_answer = max(distribution.items(), key=lambda kv: kv[1])[0]
+                except Exception:
+                    proposed_answer = None
+
+            proposed_text = ""
+            if proposed_answer is not None:
+                proposed_text = _pick_attempt_text_for_answer(int(proposed_answer))
+
+            if proposed_answer is not None and proposed_text:
+                refinement_prompt = build_prompt_critique_refine(
+                    problem_latex,
+                    proposed_text,
+                    int(proposed_answer),
+                    agreement_info['distribution'],
+                    hints=hints,
+                )
+            else:
+                refinement_prompt = build_prompt_refinement(
+                    problem_latex,
+                    valid_answers,
+                    agreement_info['distribution'],
+                    hints=hints,
+                )
             
             # Run refinement attempt with custom prompt
             answer, metadata = solve_single_attempt(
@@ -739,7 +865,7 @@ def solve_math_problem_with_traces(problem_latex: str) -> tuple[int, list[dict]]
     Returns:
         Tuple of (integer answer, list of metadata dicts with traces)
     """
-    from src.prompt import build_prompt_refinement
+    from src.prompt import build_prompt_refinement, build_prompt_critique_refine
     
     # Use cached model for efficiency
     model, tokenizer = get_cached_model_and_tokenizer()
@@ -814,18 +940,63 @@ def solve_math_problem_with_traces(problem_latex: str) -> tuple[int, list[dict]]
         
         logger.info(f"Low agreement ({agreement_info['agreement']:.0%}) - initiating iterative refinement")
         
+        def _pick_attempt_text_for_answer(target_answer: int) -> str:
+            best_idx = None
+            best_score = -1.0
+            for idx, (ans, md) in enumerate(zip(answers, all_metadata)):
+                if ans is None or ans != target_answer:
+                    continue
+                score = 0.0
+                if md.get("code_success"):
+                    score += 3.0
+                if md.get("code_text_agree"):
+                    score += 1.0
+                if md.get("has_boxed"):
+                    score += 0.5
+                if md.get("is_greedy") or md.get("attempt_num") == 1:
+                    score += 0.2
+                txt = md.get("generated_text") or ""
+                score += min(1.0, len(txt) / 2000.0)
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is None:
+                return ""
+            return all_metadata[best_idx].get("generated_text", "") or ""
+
         for refine_i in range(MAX_REFINEMENT_ATTEMPTS):
-            refine_num = NUM_ATTEMPTS + refine_i + 1
+            refine_num = len(answers) + 1
             logger.info(f"Refinement attempt {refine_i + 1}/{MAX_REFINEMENT_ATTEMPTS}")
             
             # Build refinement prompt with info about disagreement
             valid_answers = [a for a in answers if a is not None]
-            refinement_prompt = build_prompt_refinement(
-                problem_latex,
-                valid_answers,
-                agreement_info['distribution'],
-                hints=hints
-            )
+            distribution = agreement_info.get('distribution', {})
+            proposed_answer = None
+            if distribution:
+                try:
+                    proposed_answer = max(distribution.items(), key=lambda kv: kv[1])[0]
+                except Exception:
+                    proposed_answer = None
+
+            proposed_text = ""
+            if proposed_answer is not None:
+                proposed_text = _pick_attempt_text_for_answer(int(proposed_answer))
+
+            if proposed_answer is not None and proposed_text:
+                refinement_prompt = build_prompt_critique_refine(
+                    problem_latex,
+                    proposed_text,
+                    int(proposed_answer),
+                    agreement_info['distribution'],
+                    hints=hints,
+                )
+            else:
+                refinement_prompt = build_prompt_refinement(
+                    problem_latex,
+                    valid_answers,
+                    agreement_info['distribution'],
+                    hints=hints,
+                )
             
             # Run refinement attempt with custom prompt
             answer, metadata = solve_single_attempt(

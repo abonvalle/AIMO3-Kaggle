@@ -465,6 +465,71 @@ Put your final integer answer in \\boxed{{}}.
 Careful Solution:"""
 
 
+def build_prompt_critique_refine(
+    problem_latex: str,
+    proposed_solution_text: str,
+    proposed_answer: int,
+    answer_distribution: dict,
+    hints: str = "",
+) -> str:
+    """Build a prompt that first critiques a prior attempt, then refines.
+
+    This is useful when multiple attempts disagree: we feed one concrete prior
+    attempt back to the model and require an explicit error-finding phase
+    before producing a corrected solution.
+
+    Args:
+        problem_latex: Problem statement in LaTeX format
+        proposed_solution_text: Raw text from a previous attempt (may include code)
+        proposed_answer: The previous attempt's final answer
+        answer_distribution: Dict mapping answers to their counts
+        hints: Optional problem-specific hints
+
+    Returns:
+        Formatted prompt string
+    """
+    cleaned_problem = clean_latex(problem_latex)
+
+    # Keep the prior attempt snippet bounded to control context length.
+    max_chars = 6000
+    snippet = proposed_solution_text or ""
+    truncated_note = ""
+    if len(snippet) > max_chars:
+        snippet = snippet[-max_chars:]
+        truncated_note = "(truncated to last 6000 chars)"
+
+    sorted_answers = sorted(answer_distribution.items(), key=lambda x: -x[1])
+    distribution_str = ", ".join([f"{ans}: {count} vote(s)" for ans, count in sorted_answers])
+
+    hint_section = f"\n{hints}\n" if hints else ""
+
+    return f"""Solve this math problem carefully. Previous attempts disagree.
+
+Problem:
+{cleaned_problem}
+{hint_section}
+Previous attempt results: {distribution_str}
+
+One prior attempt claimed the answer is {proposed_answer}. You will:
+1) Critique that attempt by finding specific mistakes or unjustified steps.
+2) Then solve correctly (from scratch if needed), verifying computations with Python/SymPy.
+
+Prior attempt text {truncated_note}:
+
+```text
+{snippet}
+```
+
+Instructions:
+- In the critique, list concrete issues (math/logical/computation/constraints).
+- In the solution, prefer exact arithmetic (SymPy Rational / Fraction).
+- Print any final computed value and end with a single integer in \\boxed{{}}.
+
+Critique (be specific):
+
+Corrected Solution:"""
+
+
 def build_prompt_verification(
     problem_latex: str,
     proposed_answer: int,

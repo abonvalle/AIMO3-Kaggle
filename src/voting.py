@@ -103,7 +103,7 @@ def weighted_majority_vote(
     Weighted voting based on solution confidence indicators.
     
     Weights are assigned based on:
-    - Code execution success (+0.5)
+    - Code execution success (+2.0)
     - Code and text answer agreement (+0.3)
     - Greedy decoding (first attempt) (+0.2)
     - Boxed answer found (+0.2)
@@ -133,7 +133,15 @@ def weighted_majority_vote(
 
     learned_weights = _get_learned_weights()
     
-    for answer, metadata in zip(answers, metadata_list):
+    # If we have any code-backed answers, only vote among them.
+    # This tends to be more reliable than pure text extraction.
+    pairs = list(zip(answers, metadata_list))
+    code_pairs = [(a, m) for (a, m) in pairs if a is not None and m.get("code_success")]
+    if code_pairs:
+        logger.info(f"Weighted vote: restricting to {len(code_pairs)} code-backed attempt(s)")
+        pairs = code_pairs
+
+    for answer, metadata in pairs:
         if answer is None:
             continue
         
@@ -143,7 +151,7 @@ def weighted_majority_vote(
         
         # Boost if code executed successfully
         if metadata.get("code_success"):
-            weight += 0.5
+            weight += 2.0
             reasons.append("code_success")
         
         # Boost if code and text answers agree

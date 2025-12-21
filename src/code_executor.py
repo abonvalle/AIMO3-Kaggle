@@ -20,19 +20,27 @@ SAFE_IMPORTS = """
 import math
 import itertools
 import functools
+import operator
+import random
 from fractions import Fraction
 from decimal import Decimal
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 try:
     from sympy import *
     from sympy.ntheory import *
     from sympy.combinatorics import *
+    from sympy.functions.combinatorial.numbers import *
 except ImportError:
     pass
 
 try:
     import numpy as np
+except ImportError:
+    pass
+
+try:
+    import networkx as nx
 except ImportError:
     pass
 """
