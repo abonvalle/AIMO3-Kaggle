@@ -343,15 +343,36 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
             example = COMPACT_EXAMPLE
     else:
         example = ""
+
+    # Optional retrieval from reference.csv for similar examples
+    retrieval_section = ""
+    try:
+        from src.config import ENABLE_REFERENCE_RETRIEVAL, RETRIEVAL_TOP_K, RETRIEVAL_INCLUDE_ANSWER
+        if ENABLE_REFERENCE_RETRIEVAL and RETRIEVAL_TOP_K > 0:
+            from src.retrieval import retrieve_similar_problems, format_retrieved_examples_for_prompt
+
+            examples = retrieve_similar_problems(cleaned_problem, k=RETRIEVAL_TOP_K)
+            retrieval_section = format_retrieved_examples_for_prompt(
+                examples,
+                include_answer=RETRIEVAL_INCLUDE_ANSWER,
+                max_chars_per_problem=900,
+            )
+    except Exception:
+        # Retrieval is a best-effort augmentation; never fail solving because of it.
+        retrieval_section = ""
     
+    extra_math_instruction = ""
+    if "/" in cleaned_problem or "\\frac" in cleaned_problem:
+        extra_math_instruction = "\nWhen using Python, prefer exact arithmetic (fractions.Fraction or sympy.Rational) instead of floats.\n"
+
     return f"""Solve this math problem. Use Python code to help with calculations when needed.
 
-{example}Now solve this problem:
+{example}{retrieval_section}Now solve this problem:
 
 Problem:
 {cleaned_problem}
 {hint_section}
-Please solve this problem step by step. You can write Python code using sympy to help verify your calculations. Put your final integer answer in \\boxed{{}}.
+Please solve this problem step by step. You can write Python code using sympy to help verify your calculations.{extra_math_instruction}Put your final integer answer in \\boxed{{}}.
 
 Solution:"""
 

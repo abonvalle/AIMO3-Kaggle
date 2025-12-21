@@ -44,16 +44,21 @@ def extract_constraints(problem: str) -> dict:
             constraints['modulo'] = int(match.group(1))
             break
     
-    # Check if answer should be positive
+    # Check if answer should be strictly positive
     if any(phrase in problem_lower for phrase in [
         'positive integer', 'positive integers',
         'natural number', 'natural numbers',
-        'how many', 'number of ways', 'count'
     ]):
         constraints['positive'] = True
     
     # Check if answer should be non-negative
     if 'non-negative' in problem_lower or 'nonnegative' in problem_lower:
+        constraints['non_negative'] = True
+
+    # Counting-style questions typically allow 0 unless explicitly stated otherwise
+    if any(phrase in problem_lower for phrase in [
+        'how many', 'number of ways', 'count'
+    ]):
         constraints['non_negative'] = True
     
     # Look for explicit bounds

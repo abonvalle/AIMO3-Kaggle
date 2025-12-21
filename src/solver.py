@@ -20,7 +20,7 @@ from src.config import (
 from src.model import get_model_and_tokenizer, is_gguf_backend, generate_gguf
 from src.answer import extract_answer, extract_boxed_answer
 from src.voting import majority_vote, weighted_majority_vote
-from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification
+from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification, build_prompt_self_consistency_check
 from src.code_executor import execute_and_extract, execute_and_extract_multi_turn, build_code_continuation_prompt
 from src.validation import validate_and_fix_answer, check_answer_agreement
 from src.classification import get_classification_info
@@ -218,6 +218,10 @@ def _solve_single_attempt_gguf(
                     build_code_continuation_prompt,
                     problem_latex
                 )
+                # Prefer the updated text (includes tool feedback) for downstream extraction/logging
+                if updated_text:
+                    generated_text = updated_text
+                    metadata["generated_text"] = generated_text
                 if code_turns > 1:
                     logger.info(f"Attempt {attempt_num}: Multi-turn code used {code_turns} turns")
             else:
@@ -235,8 +239,8 @@ def _solve_single_attempt_gguf(
         if boxed_answer is not None:
             metadata["has_boxed"] = True
         
-        # Extract answer from text (boxed or last number)
-        text_answer = extract_answer(generated_text)
+        # Extract answer from text (boxed or last number). Pass problem for modulo-aware extraction.
+        text_answer = extract_answer(generated_text, problem_latex)
         metadata["text_answer"] = text_answer
         
         # Check if code and text answers agree
@@ -355,6 +359,10 @@ def _solve_single_attempt_transformers(
                     build_code_continuation_prompt,
                     problem_latex
                 )
+                # Prefer the updated text (includes tool feedback) for downstream extraction/logging
+                if updated_text:
+                    generated_text = updated_text
+                    metadata["generated_text"] = generated_text
                 if code_turns > 1:
                     logger.info(f"Attempt {attempt_num}: Multi-turn code used {code_turns} turns")
             else:
@@ -372,8 +380,8 @@ def _solve_single_attempt_transformers(
         if boxed_answer is not None:
             metadata["has_boxed"] = True
         
-        # Extract answer from text (boxed or last number)
-        text_answer = extract_answer(generated_text)
+        # Extract answer from text (boxed or last number). Pass problem for modulo-aware extraction.
+        text_answer = extract_answer(generated_text, problem_latex)
         metadata["text_answer"] = text_answer
         
         # Check if code and text answers agree
@@ -646,6 +654,69 @@ def solve_math_problem(problem_latex: str) -> int:
                     logger.info(f"Verification returned no answer, keeping: {final_answer}")
             else:
                 logger.debug(f"High confidence ({confidence_score:.2f}) - skipping verification")
+
+    # Phase 4: Arbiter pass if we still have disagreement after refinement/verification
+    # This is a single extra attempt whose job is to pick among candidate answers.
+    try:
+        post_info = check_answer_agreement(answers)
+        if post_info.get('unique_answers', 0) > 1:
+            # Trigger arbiter when weighted vote margin is small or overall agreement is low.
+            # We approximate margin by recomputing top-2 weighted scores.
+            from collections import defaultdict
+            scores = defaultdict(float)
+            for ans, md in zip(answers, all_metadata):
+                if ans is None:
+                    continue
+                # Mirror voting weight logic but keep per-answer totals here.
+                w = 1.0
+                if md.get('code_success'):
+                    w += 0.5
+                if md.get('code_text_agree'):
+                    w += 0.3
+                if md.get('is_greedy') or md.get('attempt_num') == 1:
+                    w += 0.2
+                if md.get('has_boxed'):
+                    w += 0.2
+                if md.get('is_verification'):
+                    w += 0.4
+                if md.get('is_refinement'):
+                    w += 0.1
+                temp = md.get('temperature', 1.0)
+                if temp is not None and temp <= 0.3:
+                    w += 0.1
+                scores[ans] += w
+
+            sorted_scores = sorted(scores.items(), key=lambda x: -x[1])
+            margin = (sorted_scores[0][1] - sorted_scores[1][1]) if len(sorted_scores) >= 2 else 999.0
+            should_arbitrate = post_info.get('agreement', 0.0) < 0.6 or margin < 0.5
+
+            if should_arbitrate:
+                candidates = [int(a) for a in post_info['distribution'].keys() if a is not None]
+                if candidates:
+                    logger.info(f"Arbiter triggered: agreement={post_info.get('agreement', 0.0):.0%}, margin={margin:.2f}")
+                    arb_prompt = build_prompt_self_consistency_check(problem_latex, candidates, post_info['distribution'])
+                    arb_answer, arb_md = solve_single_attempt(
+                        problem_latex,
+                        model,
+                        tokenizer,
+                        attempt_num=len(answers) + 1,
+                        use_sampling=True,
+                        hints=hints,
+                        custom_prompt=arb_prompt,
+                        temperature_override=0.2,
+                        problem_type=problem_type,
+                    )
+                    arb_md["is_arbiter"] = True
+                    if arb_answer is not None:
+                        arb_answer = validate_and_fix_answer(arb_answer, problem_latex, fallback=final_answer)
+                        answers.append(arb_answer)
+                        # Give arbiter a strong weight comparable to verification.
+                        arb_md["is_verification"] = True
+                        all_metadata.append(arb_md)
+                        final_answer = weighted_majority_vote(answers, all_metadata)
+                        logger.info(f"Arbiter updated final answer to: {final_answer}")
+    except Exception as e:
+        logger.debug(f"Arbiter pass skipped due to error: {e}")
     
     # Final validation on the chosen answer
     final_answer = validate_and_fix_answer(final_answer, problem_latex, fallback=DEFAULT_ANSWER)

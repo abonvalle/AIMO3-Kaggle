@@ -45,11 +45,16 @@ CODE_FIXES = [
         "check": lambda code, output: "result" in code.lower() or "answer" in code.lower(),
         "fix": lambda code: code + "\nprint(result if 'result' in dir() else answer if 'answer' in dir() else 'No result')"
     },
-    # Fix integer division
+    # Encourage exact rational arithmetic (avoid changing semantics via //)
+    # If the code uses simple rational literals like 1/2, wrap them with Fraction.
     {
-        "pattern": r"(\d+)\s*/\s*(\d+)",
-        "check": lambda code, output: "/" in code and "//" not in code,
-        "fix": lambda code: code.replace(" / ", " // ")
+        "pattern": r"(?<!/)\b(\d+)\s*/\s*(\d+)\b(?!/)",
+        "check": lambda code, output: "/" in code and "Fraction" not in code and "Rational" not in code,
+        "fix": lambda code: "from fractions import Fraction\n" + re.sub(
+            r"(?<!/)\b(\d+)\s*/\s*(\d+)\b(?!/)",
+            r"Fraction(\1, \2)",
+            code,
+        )
     },
     # Fix SymPy simplify issues
     {
@@ -469,6 +474,8 @@ Error:
 
 Please fix the code and try again. Make sure to print the final integer answer.
 
+Prefer exact arithmetic: use Fraction from fractions or SymPy Rational, not floating point.
+
 ```python"""
     elif output:
         return f"""The code executed and produced this output:
@@ -478,10 +485,14 @@ This doesn't seem to be a clear integer answer. Please analyze this output and e
 1. Extract the final answer and print just the integer, or
 2. Write corrected code that computes and prints the final integer answer.
 
+Prefer exact arithmetic: use Fraction from fractions or SymPy Rational, not floating point.
+
 The answer should be a non-negative integer.
 
 ```python"""
     else:
         return """The code executed but produced no output. Please fix the code to print the final integer answer.
+
+    Prefer exact arithmetic: use Fraction from fractions or SymPy Rational, not floating point.
 
 ```python"""

@@ -80,6 +80,18 @@ EMBEDDING_MODEL = "all-MiniLM-L6-v2"  # Fast, good quality model
 EMBEDDING_CLASSIFICATION_THRESHOLD = 0.5  # Minimum similarity to classify
 
 # -----------------------------------------------------------------------------
+# Retrieval Configuration (reference.csv few-shot)
+# -----------------------------------------------------------------------------
+ENABLE_REFERENCE_RETRIEVAL = True
+RETRIEVAL_TOP_K = 3
+RETRIEVAL_INCLUDE_ANSWER = False  # Usually better to avoid leaking exact answers
+
+# -----------------------------------------------------------------------------
+# Optional learned voting weights (offline calibration)
+# -----------------------------------------------------------------------------
+LEARNED_VOTING_WEIGHTS_PATH = os.getenv("LEARNED_VOTING_WEIGHTS_PATH", "")
+
+# -----------------------------------------------------------------------------
 # Code Execution Configuration
 # -----------------------------------------------------------------------------
 CODE_TIMEOUT = 60  # Timeout in seconds for code execution

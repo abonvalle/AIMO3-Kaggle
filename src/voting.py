@@ -8,8 +8,60 @@ from typing import Optional
 
 from src.config import DEFAULT_ANSWER
 from src.logger import get_logger
+from src.config import LEARNED_VOTING_WEIGHTS_PATH
+from src.learned_weights import load_learned_weights
 
 logger = get_logger(__name__)
+
+_cached_learned_weights: dict[str, float] | None = None
+
+
+def _get_learned_weights() -> dict[str, float] | None:
+    global _cached_learned_weights
+    if _cached_learned_weights is not None:
+        return _cached_learned_weights
+    if not LEARNED_VOTING_WEIGHTS_PATH:
+        return None
+    weights = load_learned_weights(LEARNED_VOTING_WEIGHTS_PATH)
+    _cached_learned_weights = weights
+    if weights:
+        logger.info(f"Loaded learned voting weights from {LEARNED_VOTING_WEIGHTS_PATH}")
+    return weights
+
+
+def _score_with_learned_weights(metadata: dict, weights: dict[str, float]) -> float:
+    """Compute a learned score contribution for an attempt.
+
+    This is a linear model over attempt metadata. We use it as an additive
+    delta to the base vote weight, preserving the existing heuristic behavior.
+    """
+    temp = metadata.get("temperature", 1.0)
+    try:
+        temp_val = float(temp) if temp is not None else 1.0
+    except Exception:
+        temp_val = 1.0
+
+    features = {
+        "bias": 1.0,
+        "code_success": 1.0 if metadata.get("code_success") else 0.0,
+        "code_text_agree": 1.0 if metadata.get("code_text_agree") else 0.0,
+        "is_greedy": 1.0 if (metadata.get("is_greedy") or metadata.get("attempt_num") == 1) else 0.0,
+        "has_boxed": 1.0 if metadata.get("has_boxed") else 0.0,
+        "is_refinement": 1.0 if metadata.get("is_refinement") else 0.0,
+        "is_verification": 1.0 if metadata.get("is_verification") else 0.0,
+        "low_temp": 1.0 if temp_val <= 0.3 else 0.0,
+        "temperature": temp_val,
+        "code_turns": float(metadata.get("code_turns", 1.0) or 1.0),
+    }
+
+    score = 0.0
+    for k, v in features.items():
+        w = weights.get(k)
+        if w is None:
+            continue
+        score += float(w) * float(v)
+
+    return float(score)
 
 
 def majority_vote(answers: list[Optional[int]], default: int = DEFAULT_ANSWER) -> int:
@@ -78,6 +130,8 @@ def weighted_majority_vote(
     """
     scores = defaultdict(float)
     vote_details = defaultdict(list)
+
+    learned_weights = _get_learned_weights()
     
     for answer, metadata in zip(answers, metadata_list):
         if answer is None:
@@ -122,6 +176,14 @@ def weighted_majority_vote(
         if temp is not None and temp <= 0.3:
             weight += 0.1
             reasons.append("low_temp")
+
+        # Optional learned adjustment (offline calibrated)
+        if learned_weights:
+            learned_delta = _score_with_learned_weights(metadata, learned_weights)
+            # Keep the learned effect bounded so it doesn't dominate catastrophically.
+            learned_delta = max(-1.5, min(1.5, learned_delta))
+            weight += learned_delta
+            reasons.append(f"learned({learned_delta:+.2f})")
         
         scores[answer] += weight
         vote_details[answer].append({
