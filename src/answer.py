@@ -79,14 +79,33 @@ def extract_modular_answer(text: str, modulo: Optional[int] = None) -> Optional[
     Returns:
         Integer answer if found, None otherwise
     """
+    def _power_of_10_exponent(m: int) -> Optional[int]:
+        if m <= 0:
+            return None
+        exp = 0
+        while m % 10 == 0:
+            m //= 10
+            exp += 1
+        return exp if m == 1 else None
+
     # If specific modulo provided, look for it explicitly
     if modulo is not None:
+        pow10_exp = _power_of_10_exponent(modulo)
         specific_patterns = [
             rf'≡\s*(-?\d+)\s*\(?\s*mod\s*{modulo}\s*\)?',  # ≡ 123 (mod 1000)
             rf'remainder\s+(?:is\s+)?(-?\d+)\s+when\s+divided\s+by\s+{modulo}',
             rf'(-?\d+)\s*\(?\s*mod\s*{modulo}\s*\)?',  # 123 (mod 1000)
             rf'remainder\s+(?:is\s+)?(-?\d+).*?(?:modulo|mod)\s*{modulo}',
         ]
+
+        # Also support mod 10^k / mod 10^{k} when modulo is a power of 10.
+        if pow10_exp is not None:
+            specific_patterns.extend([
+                rf'≡\s*(-?\d+)\s*\(?\s*mod\s*10\s*\^\s*\{{?{pow10_exp}\}}?\s*\)?',
+                rf'(-?\d+)\s*\(?\s*mod\s*10\s*\^\s*\{{?{pow10_exp}\}}?\s*\)?',
+                rf'answer\s+(?:is\s+)?(-?\d+)\s*(?:\(?\s*mod|\s+mod)\s*10\s*\^\s*\{{?{pow10_exp}\}}?',
+            ])
+
         for pattern in specific_patterns:
             matches = re.findall(pattern, text, re.IGNORECASE)
             if matches:
@@ -98,6 +117,8 @@ def extract_modular_answer(text: str, modulo: Optional[int] = None) -> Optional[
     general_patterns = [
         # ≡ 123 (mod n) or ≡ 123 mod n
         r'≡\s*(-?\d+)\s*\(?\s*mod(?:ulo)?\s*\d+\s*\)?',
+        # ≡ 123 (mod 10^k) / ≡ 123 (mod 10^{k})
+        r'≡\s*(-?\d+)\s*\(?\s*mod(?:ulo)?\s*10\s*\^\s*\{?(\d+)\}?\s*\)?',
         # "remainder is 123" or "the remainder is 123"
         r'(?:the\s+)?remainder\s+(?:is\s+|=\s*)?(-?\d+)',
         # "leaves remainder 123"
@@ -113,7 +134,11 @@ def extract_modular_answer(text: str, modulo: Optional[int] = None) -> Optional[
     for pattern in general_patterns:
         matches = re.findall(pattern, text, re.IGNORECASE)
         if matches:
-            return int(matches[-1])
+            last = matches[-1]
+            if isinstance(last, tuple) and len(last) == 2:
+                val, exp = last
+                return int(val) % (10 ** int(exp))
+            return int(last)
     
     return None
 
@@ -256,7 +281,8 @@ def detect_modulo_in_problem(problem: str) -> Optional[int]:
         r'mod(?:ulo)?\s*(\d+)\s*\??$',  # Ends with "mod 1000?"
         r'\(mod\s*(\d+)\)',  # (mod 1000)
         r'modulo\s+(\d+)',
-        r'mod\s+10\^(\d+)',  # mod 10^5 -> extract exponent, compute later
+        r'mod\s+10\s*\^\s*\{?(\d+)\}?',  # mod 10^5 / mod 10^{5}
+        r'\(\s*mod\s*10\s*\^\s*\{?(\d+)\}?\s*\)',  # (mod 10^5) / (mod 10^{5})
     ]
     
     for pattern in patterns:

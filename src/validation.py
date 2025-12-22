@@ -17,6 +17,14 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 
 
+# AIMO competition answers are guaranteed to lie in [0, 99999].
+# Enforcing this at the very end prevents invalid Kaggle submissions
+# when a model emits an out-of-range integer.
+AIMO_ANSWER_MIN = 0
+AIMO_ANSWER_MAX = 99999
+AIMO_ANSWER_MOD = 100000
+
+
 def extract_constraints(problem: str) -> dict:
     """
     Extract numerical constraints from problem text.
@@ -30,18 +38,24 @@ def extract_constraints(problem: str) -> dict:
     constraints = {}
     problem_lower = problem.lower()
     
-    # Look for modulo constraints: "mod 1000", "modulo 1000000007"
+    # Look for modulo constraints: "mod 1000", "modulo 1000000007", "mod 10^5", "mod 10^{5}"
     mod_patterns = [
         r'(?:find|compute|what is).*?(?:mod|modulo)\s*(\d+)',
         r'remainder.*?(?:divided by|when dividing by)\s*(\d+)',
         r'mod\s*(\d+)\s*$',
         r'modulo\s*(\d+)',
+        r'mod\s*10\s*\^\s*\{?(\d+)\}?',
+        r'modulo\s*10\s*\^\s*\{?(\d+)\}?',
+        r'\(\s*mod\s*10\s*\^\s*\{?(\d+)\}?\s*\)',
     ]
     
     for pattern in mod_patterns:
         match = re.search(pattern, problem_lower)
         if match:
-            constraints['modulo'] = int(match.group(1))
+            if '10' in pattern and '^' in pattern:
+                constraints['modulo'] = 10 ** int(match.group(1))
+            else:
+                constraints['modulo'] = int(match.group(1))
             break
     
     # Check if answer should be strictly positive
@@ -344,6 +358,14 @@ def validate_and_fix_answer(
     else:
         logger.debug(f"Answer {answer} passed all validation checks")
     
+    # Final safety: AIMO answers must be within [0, 99999].
+    # If the model produced an out-of-range integer, wrap it into the allowed range.
+    # This is consistent with the dataset guarantee that the *true* answer is in-range.
+    if answer < AIMO_ANSWER_MIN or answer > AIMO_ANSWER_MAX:
+        wrapped = answer % AIMO_ANSWER_MOD
+        logger.warning(f"Answer {answer} out of AIMO range; wrapped to {wrapped}")
+        answer = wrapped
+
     return answer
 
 
