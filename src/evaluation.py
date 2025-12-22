@@ -117,6 +117,8 @@ def test_locally(
     test_set = val_df.head(num_samples)
     
     correct = 0
+    exported = 0
+    exported_problem_ids: set[str] = set()
     total = len(test_set)
     
     logger.info(f"Testing on {total} problems...")
@@ -171,17 +173,24 @@ def test_locally(
 
         # Save correct problems/attempts for later fine-tuning.
         if export_training_data and all_metadata is not None:
-            export_correct_attempts_jsonl(
-                problem_id=str(problem_id),
-                problem=problem_text,
-                expected_answer=expected_answer,
-                predicted_answer=predicted_answer,
-                attempts=all_metadata,
-            )
+            pid = str(problem_id)
+            if pid not in exported_problem_ids:
+                out_path = export_correct_attempts_jsonl(
+                    problem_id=pid,
+                    problem=problem_text,
+                    expected_answer=expected_answer,
+                    predicted_answer=predicted_answer,
+                    attempts=all_metadata,
+                )
+                if out_path:
+                    exported += 1
+                    exported_problem_ids.add(pid)
     
     accuracy = (correct / total) * 100
     logger.info(f"\n{'='*60}")
     logger.info(f"Local Test Results: {correct}/{total} correct ({accuracy:.1f}%)")
+    if export_training_data:
+        logger.info(f"Training examples exported: {exported}")
     if save_traces:
         logger.info(f"Traces saved to: {traces_dir}")
     logger.info(f"{'='*60}\n")
