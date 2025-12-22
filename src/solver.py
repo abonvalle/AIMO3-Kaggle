@@ -135,7 +135,9 @@ def check_early_stopping(
         return False, 0.0
     
     valid_answers = [a for a in answers if a is not None]
-    if not valid_answers:
+    # Do not early-stop based on missing answers. Require enough non-None answers
+    # to establish real agreement.
+    if len(valid_answers) < min_attempts:
         return False, 0.0
     
     from collections import Counter
@@ -155,7 +157,9 @@ def check_early_stopping(
             return False, agreement
     
     if should_stop:
-        logger.info(f"Early stopping triggered: {agreement:.0%} agreement after {len(answers)} attempts")
+        logger.info(
+            f"Early stopping triggered: {agreement:.0%} agreement among {len(valid_answers)}/{len(answers)} non-None answers"
+        )
     
     return should_stop, agreement
 

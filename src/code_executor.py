@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import os
+import sys
 from typing import Optional, Tuple
 
 from src.config import CODE_TIMEOUT, CODE_MAX_RETRIES, ENABLE_CODE_RETRY, ENABLE_MULTI_TURN_CODE, MAX_CODE_TURNS
@@ -276,7 +277,7 @@ def execute_code(code: str, timeout: Optional[int] = None) -> Tuple[bool, str]:
         try:
             # Execute the code
             result = subprocess.run(
-                ['python', temp_path],
+                [sys.executable, temp_path],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -381,6 +382,7 @@ def extract_answer_from_code_output(output: str) -> Optional[int]:
         r"FINAL_ANSWER\s*[:=]\s*(-?\d+)",
         r"FINAL\s*[:=]\s*(-?\d+)",
         r"ANSWER\s*[:=]\s*(-?\d+)",
+        r"RESULT\s*[:=]\s*(-?\d+)",
     ]
     for pat in marker_patterns:
         matches = re.findall(pat, output, flags=re.IGNORECASE)
@@ -395,6 +397,11 @@ def extract_answer_from_code_output(output: str) -> Optional[int]:
     last = lines[-1]
     if re.fullmatch(r"-?\d+", last):
         return int(last)
+
+    # Common pattern: "Answer: 123." or "Result = 123," on the last line.
+    m = re.fullmatch(r"(?:final_answer|final|answer|result)\s*[:=]\s*(-?\d+)[\s\.,;]*", last, flags=re.IGNORECASE)
+    if m:
+        return int(m.group(1))
     
     return None
 
