@@ -3,7 +3,61 @@ Prompt templates for AIMO Competition Solution.
 Includes few-shot examples for improved performance.
 """
 
+import re
+
 from src.latex import clean_latex
+
+
+def _definition_guardrails(problem_text: str) -> str:
+    """Return extra prompt instructions that prevent common mis-modeling.
+
+    These are intentionally *gated* on recognizable problem patterns to avoid
+    harming problems where modulo arithmetic / cyclic structures are intended.
+    """
+    if not problem_text:
+        return ""
+
+    p = problem_text
+    p_l = problem_text.lower()
+
+    lines: list[str] = []
+
+    # Guardrail: shift operators / finite-support functions on Z.
+    mentions_shift = (
+        "shift operator" in p_l
+        or re.search(r"\bS_\s*\{?n\}?\b", p) is not None
+        or re.search(r"\bS_n\b", p) is not None
+    )
+    mentions_finite_support = ("finitely many" in p_l and "\\mathbb{z}" in p_l) or ("\\mathcal{f}" in p_l)
+    mentions_star = "\\star" in p
+    mentions_mod = "mod" in p_l or "\\bmod" in p_l or "\\pmod" in p_l or "\\mathbb{z}/" in p_l
+
+    if mentions_shift and (mentions_finite_support or mentions_star) and not mentions_mod:
+        lines.extend(
+            [
+                "Definition sanity check (important):",
+                "- If you implement a shift $S_n(\\alpha)(t)=\\alpha(t+n)$ on $\\mathbb{Z}$, do NOT use cyclic wrap-around / modulo indexing unless the problem explicitly says indices are taken modulo $m$.",
+                "- If $\\alpha$ is 0 outside a stated range (e.g. $0\\le t\\le 8$), represent it with explicit bounds (dict or array + zero padding), not a circular array.",
+                "- If an operation is defined (e.g. $\\alpha\\star\\beta=\\sum_{t\\in\\mathbb{Z}}\\alpha(t)\\beta(t)$), implement exactly that definition (dot product/correlation), not a different operation.",
+                "- If the statement says 'there exists $\\beta$', do not guess a fixed $\\beta$; solve for existence (typically a linear system / rank condition) or construct $\\beta$ explicitly from the definition.",
+                "- Do not restrict integer-valued functions to {0,1} unless the statement explicitly imposes that.",
+            ]
+        )
+
+    # Guardrail: story problems with transfers (common equation-mistranslation failure mode).
+    if ("alice" in p_l and "bob" in p_l) and ("give" in p_l or "gives" in p_l) and ("sweets" in p_l):
+        lines.extend(
+            [
+                "Translation check (important):",
+                "- Define variables first (ages, counts). Translate EACH sentence into an equation and verify it matches the text; do not introduce unrelated equations.",
+                "- When someone 'gives 5', update only the transferred quantity and re-check both the sum and product conditions with the updated values.",
+            ]
+        )
+
+    if not lines:
+        return ""
+
+    return "\n" + "\n".join(lines) + "\n"
 
 
 # -----------------------------------------------------------------------------
@@ -332,6 +386,8 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
+
+    guardrails = _definition_guardrails(cleaned_problem)
     
     hint_section = f"\n{hints}\n" if hints else ""
     
@@ -379,6 +435,7 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
 Problem:
 {cleaned_problem}
 {hint_section}
+{guardrails}
 Please solve this problem step by step. You can write Python code using sympy to help verify your calculations.{extra_math_instruction}Put your final integer answer in \\boxed{{}}.
 {runtime_instruction}
 

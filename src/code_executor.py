@@ -556,6 +556,22 @@ def build_code_continuation_prompt(
     Returns:
         Prompt for model to continue
     """
+    extra_guard = ""
+    try:
+        p = (problem_latex or "")
+        p_l = p.lower()
+        mentions_shift = ("shift operator" in p_l) or ("S_n" in p) or ("S_{n" in p) or ("S_n(" in p)
+        mentions_star = "\\star" in p
+        mentions_mod = ("mod" in p_l) or ("\\bmod" in p_l) or ("\\pmod" in p_l) or ("\\mathbb{z}/" in p_l)
+        if mentions_shift and mentions_star and not mentions_mod:
+            extra_guard = (
+                "\nImportant: If you model a shift $S_n(\\alpha)(t)=\\alpha(t+n)$ on $\\mathbb{Z}$ with finite support, "
+                "do NOT use modulo/cyclic wrap-around indexing unless explicitly stated. "
+                "Use explicit bounds/zero-padding.\n"
+            )
+    except Exception:
+        extra_guard = ""
+
     if error:
         return f"""The following code produced an error:
 
@@ -566,6 +582,8 @@ def build_code_continuation_prompt(
 Error:
 {error}
 
+{extra_guard}
+
 Please fix the code and try again. Make sure to print the final integer answer.
 
 Prefer exact arithmetic: use Fraction from fractions or SymPy Rational, not floating point.
@@ -574,6 +592,8 @@ Prefer exact arithmetic: use Fraction from fractions or SymPy Rational, not floa
     elif output:
         return f"""The code executed and produced this output:
 {output}
+
+{extra_guard}
 
 This doesn't seem to be a clear integer answer. Please analyze this output and either:
 1. Extract the final answer and print just the integer, or

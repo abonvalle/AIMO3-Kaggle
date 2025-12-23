@@ -21,7 +21,8 @@ from src.model import get_model_and_tokenizer, is_gguf_backend, is_remote_backen
 from src.answer import extract_answer, extract_boxed_answer
 from src.voting import majority_vote, weighted_majority_vote
 from src.prompt import build_prompt_tir, build_prompt_verification, build_prompt_cot_verification, build_prompt_self_consistency_check
-from src.code_executor import execute_and_extract, execute_and_extract_multi_turn, build_code_continuation_prompt
+from src.code_executor import execute_and_extract, execute_and_extract_multi_turn, build_code_continuation_prompt, extract_code_blocks
+from src.runtime_guardrails import should_reject_code_answer
 from src.validation import validate_and_fix_answer, check_answer_agreement
 from src.classification import get_classification_info
 from src.logger import get_logger
@@ -204,6 +205,8 @@ def _solve_single_attempt_gguf(
         "is_refinement": custom_prompt is not None,
         "temperature": temperature,
         "generated_text": "",
+        "guardrail_flags": [],
+        "guardrail_reasons": [],
     }
     
     try:
@@ -223,6 +226,7 @@ def _solve_single_attempt_gguf(
         
         # Try code execution first if enabled
         code_answer = None
+        code_used = ""
         code_turns = 1
         if ENABLE_CODE_EXECUTION:
             if ENABLE_MULTI_TURN_CODE:
@@ -245,12 +249,14 @@ def _solve_single_attempt_gguf(
             else:
                 # Single-turn code execution
                 code_answer = execute_and_extract(generated_text)
-            
-            if code_answer is not None:
-                metadata["code_answer"] = code_answer
-                metadata["code_success"] = True
-                metadata["code_turns"] = code_turns
-                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+
+            # Keep the last code block as "code_used" for guardrails/debug.
+            try:
+                blocks = extract_code_blocks(generated_text)
+                if blocks:
+                    code_used = blocks[-1]
+            except Exception:
+                code_used = ""
         
         # Extract boxed answer first (more reliable)
         boxed_answer = extract_boxed_answer(generated_text)
@@ -260,6 +266,29 @@ def _solve_single_attempt_gguf(
         # Extract answer from text (boxed or last number). Pass problem for modulo-aware extraction.
         text_answer = extract_answer(generated_text, problem_latex)
         metadata["text_answer"] = text_answer
+
+        # Runtime guardrails: reject suspicious code-derived answers unless corroborated.
+        if code_answer is not None:
+            rejection = should_reject_code_answer(
+                problem_text=problem_latex,
+                generated_text=generated_text,
+                code=code_used,
+                code_answer=code_answer,
+                boxed_answer=boxed_answer,
+                text_answer=text_answer,
+            )
+            if rejection.flags:
+                metadata["guardrail_flags"] = rejection.flags
+                metadata["guardrail_reasons"] = rejection.reasons
+                logger.info(
+                    f"Attempt {attempt_num}: Rejecting code answer {code_answer} due to guardrails: {', '.join(rejection.flags)}"
+                )
+                code_answer = None
+            else:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
         
         # Check if code and text answers agree
         if code_answer is not None and text_answer is not None:
@@ -313,6 +342,8 @@ def _solve_single_attempt_remote(
         "temperature": temperature,
         "generated_text": "",
         "backend": "remote",
+        "guardrail_flags": [],
+        "guardrail_reasons": [],
     }
 
     try:
@@ -327,6 +358,7 @@ def _solve_single_attempt_remote(
         metadata["generated_text"] = generated_text
 
         code_answer = None
+        code_used = ""
         code_turns = 1
         if ENABLE_CODE_EXECUTION:
             if ENABLE_MULTI_TURN_CODE:
@@ -348,11 +380,12 @@ def _solve_single_attempt_remote(
             else:
                 code_answer = execute_and_extract(generated_text)
 
-            if code_answer is not None:
-                metadata["code_answer"] = code_answer
-                metadata["code_success"] = True
-                metadata["code_turns"] = code_turns
-                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+            try:
+                blocks = extract_code_blocks(generated_text)
+                if blocks:
+                    code_used = blocks[-1]
+            except Exception:
+                code_used = ""
 
         boxed_answer = extract_boxed_answer(generated_text)
         if boxed_answer is not None:
@@ -360,6 +393,28 @@ def _solve_single_attempt_remote(
 
         text_answer = extract_answer(generated_text, problem_latex)
         metadata["text_answer"] = text_answer
+
+        if code_answer is not None:
+            rejection = should_reject_code_answer(
+                problem_text=problem_latex,
+                generated_text=generated_text,
+                code=code_used,
+                code_answer=code_answer,
+                boxed_answer=boxed_answer,
+                text_answer=text_answer,
+            )
+            if rejection.flags:
+                metadata["guardrail_flags"] = rejection.flags
+                metadata["guardrail_reasons"] = rejection.reasons
+                logger.info(
+                    f"Attempt {attempt_num}: Rejecting code answer {code_answer} due to guardrails: {', '.join(rejection.flags)}"
+                )
+                code_answer = None
+            else:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
 
         if code_answer is not None and text_answer is not None:
             metadata["code_text_agree"] = (code_answer == text_answer)
@@ -414,6 +469,8 @@ def _solve_single_attempt_transformers(
         "is_refinement": custom_prompt is not None,
         "temperature": temperature,
         "generated_text": "",
+        "guardrail_flags": [],
+        "guardrail_reasons": [],
     }
     
     try:
@@ -451,6 +508,7 @@ def _solve_single_attempt_transformers(
         
         # Try code execution first if enabled
         code_answer = None
+        code_used = ""
         code_turns = 1
         if ENABLE_CODE_EXECUTION:
             if ENABLE_MULTI_TURN_CODE:
@@ -481,12 +539,13 @@ def _solve_single_attempt_transformers(
             else:
                 # Single-turn code execution
                 code_answer = execute_and_extract(generated_text)
-            
-            if code_answer is not None:
-                metadata["code_answer"] = code_answer
-                metadata["code_success"] = True
-                metadata["code_turns"] = code_turns
-                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
+
+            try:
+                blocks = extract_code_blocks(generated_text)
+                if blocks:
+                    code_used = blocks[-1]
+            except Exception:
+                code_used = ""
         
         # Extract boxed answer first (more reliable)
         boxed_answer = extract_boxed_answer(generated_text)
@@ -496,6 +555,29 @@ def _solve_single_attempt_transformers(
         # Extract answer from text (boxed or last number). Pass problem for modulo-aware extraction.
         text_answer = extract_answer(generated_text, problem_latex)
         metadata["text_answer"] = text_answer
+
+        # Runtime guardrails: reject suspicious code-derived answers unless corroborated.
+        if code_answer is not None:
+            rejection = should_reject_code_answer(
+                problem_text=problem_latex,
+                generated_text=generated_text,
+                code=code_used,
+                code_answer=code_answer,
+                boxed_answer=boxed_answer,
+                text_answer=text_answer,
+            )
+            if rejection.flags:
+                metadata["guardrail_flags"] = rejection.flags
+                metadata["guardrail_reasons"] = rejection.reasons
+                logger.info(
+                    f"Attempt {attempt_num}: Rejecting code answer {code_answer} due to guardrails: {', '.join(rejection.flags)}"
+                )
+                code_answer = None
+            else:
+                metadata["code_answer"] = code_answer
+                metadata["code_success"] = True
+                metadata["code_turns"] = code_turns
+                logger.info(f"Attempt {attempt_num}: Got answer from code execution: {code_answer}")
         
         # Check if code and text answers agree
         if code_answer is not None and text_answer is not None:
