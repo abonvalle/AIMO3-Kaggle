@@ -108,7 +108,9 @@ def export_correct_attempts_jsonl(
         final = _final_answer_from_attempt(md)
         if final is None or int(final) != int(predicted_answer):
             continue
-        if include_only_successful_attempts and not (md.get("code_success") or md.get("has_boxed")):
+        if include_only_successful_attempts and not (
+            md.get("code_success") or md.get("has_boxed")
+        ):
             continue
         matching.append(md)
 

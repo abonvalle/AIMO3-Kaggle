@@ -72,7 +72,7 @@ ENABLE_COT_VERIFICATION = True  # Use detailed step-by-step verification
 COT_VERIFICATION_TEMPERATURE = 0.2  # Low temperature for deterministic verification
 
 # -----------------------------------------------------------------------------
-# Classification Configuration  
+# Classification Configuration
 # -----------------------------------------------------------------------------
 # Embedding-based classification (requires sentence-transformers)
 ENABLE_EMBEDDING_CLASSIFICATION = True  # Use embeddings instead of keywords
@@ -136,7 +136,12 @@ REMOTE_MODEL = os.getenv("REMOTE_MODEL", MODEL_NAME)
 # "chat" -> POST {base}/chat/completions, "completions" -> POST {base}/completions
 REMOTE_API_STYLE = os.getenv("REMOTE_API_STYLE", "chat").lower()
 REMOTE_TIMEOUT = float(os.getenv("REMOTE_TIMEOUT", "120"))
-REMOTE_VERIFY_SSL = os.getenv("REMOTE_VERIFY_SSL", "true").lower() in {"1", "true", "yes", "y"}
+REMOTE_VERIFY_SSL = os.getenv("REMOTE_VERIFY_SSL", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+    "y",
+}
 
 # Auth/header customization for hosted providers that don't use Authorization: Bearer
 REMOTE_API_KEY_HEADER = os.getenv("REMOTE_API_KEY_HEADER", "Authorization")

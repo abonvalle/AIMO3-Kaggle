@@ -22,7 +22,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, TypeGuard
 
 
 @dataclass(frozen=True)
@@ -100,9 +100,7 @@ def _is_long_geometry_defined_quantity_problem(problem_text: str) -> bool:
     # If the problem is a short/direct remainder statement, do not gate.
     # (This avoids side effects on typical number theory remainder problems.)
     looks_direct_remainder = (
-        "remainder when" in p_l
-        or "find the remainder" in p_l
-        or "divided by" in p_l
+        "remainder when" in p_l or "find the remainder" in p_l or "divided by" in p_l
     ) and not depends_on_defined
 
     if looks_direct_remainder:
@@ -146,24 +144,39 @@ def analyze_text(problem_text: str, generated_text: str) -> GuardrailResult:
     t_l = generated_text.lower()
 
     # Pattern: hallucinated assignment of (p,q) in problems that define alpha = p + sqrt(q).
-    if ("p" in p_l and "q" in p_l) and ("\\sqrt" in p or "sqrt" in p_l) and ("alpha" in p_l):
+    if (
+        ("p" in p_l and "q" in p_l)
+        and ("\\sqrt" in p or "sqrt" in p_l)
+        and ("alpha" in p_l)
+    ):
         # Only flag if BOTH p and q are set to small concrete integers via "assume/let".
         if re.search(r"\b(assume|let)\s+p\s*=\s*\d+", t_l) and re.search(
             r"\b(assume|let)\s+q\s*=\s*\d+", t_l
         ):
             flags.append("assumed_pq_constants")
-            reasons.append("Detected 'assume/let p=... and q=...' in a problem where p,q should be derived")
+            reasons.append(
+                "Detected 'assume/let p=... and q=...' in a problem where p,q should be derived"
+            )
 
     # Pattern: unjustified restriction to {0,1} for integer-valued functions.
     # Gate on function problems over Z with integer codomain.
-    if ("function" in p_l and "\\mathbb{z" in p_l and "to" in p_l) and ("{0,1}" in t or "0,1" in t_l):
+    if ("function" in p_l and "\\mathbb{z" in p_l and "to" in p_l) and (
+        "{0,1}" in t or "0,1" in t_l
+    ):
         flags.append("restricted_to_binary")
-        reasons.append("Detected restricting integer-valued function to {0,1} without statement support")
+        reasons.append(
+            "Detected restricting integer-valued function to {0,1} without statement support"
+        )
 
     return GuardrailResult(flags, reasons)
 
 
-def _ast_is_int_constant(node: ast.AST) -> bool:
+def _ast_is_int_constant(node: ast.AST) -> TypeGuard[ast.Constant]:
+    """Return True iff node is an ast.Constant holding an int.
+
+    TypeGuard helps Pylance/mypy narrow the type of the input expression.
+    """
+
     return isinstance(node, ast.Constant) and isinstance(node.value, int)
 
 
@@ -174,9 +187,16 @@ def _ast_all_int_constants(nodes: Iterable[ast.AST]) -> bool:
 def _extract_assigned_int_constants(tree: ast.AST) -> dict[str, int]:
     assigned: dict[str, int] = {}
     for node in getattr(tree, "body", []):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            if _ast_is_int_constant(node.value):
-                assigned[node.targets[0].id] = int(node.value.value)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            value = node.value
+            if _ast_is_int_constant(value):
+                const_val = value.value
+                if isinstance(const_val, int):
+                    assigned[node.targets[0].id] = const_val
     return assigned
 
 
@@ -191,9 +211,13 @@ def analyze_code(problem_text: str, code: str) -> GuardrailResult:
 
     # Guard: cyclic wrap-around in shift-on-Z problems, unless the problem explicitly mentions modulo.
     if _shift_on_integers_pattern(p) and not _mentions_modulo(p):
-        if re.search(r"%\s*\d+", code) and re.search(r"\[.*%\s*\d+.*\]", code, flags=re.DOTALL):
+        if re.search(r"%\s*\d+", code) and re.search(
+            r"\[.*%\s*\d+.*\]", code, flags=re.DOTALL
+        ):
             flags.append("cyclic_wraparound")
-            reasons.append("Detected modulo-indexing in array access in a shift-on-Z problem")
+            reasons.append(
+                "Detected modulo-indexing in array access in a shift-on-Z problem"
+            )
 
     # Guard: trivial constant-print programs (often used as fake "verification").
     try:
@@ -211,13 +235,21 @@ def analyze_code(problem_text: str, code: str) -> GuardrailResult:
         def _is_print_of_int(expr: ast.AST) -> bool:
             if not isinstance(expr, ast.Call):
                 return False
-            if isinstance(expr.func, ast.Name) and expr.func.id == "print" and expr.args:
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id == "print"
+                and expr.args
+            ):
                 arg = expr.args[0]
                 # print(123)
                 if _ast_is_int_constant(arg):
                     return True
                 # print(pow(2,3,5)) where all args are ints
-                if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id in {"pow"}:
+                if (
+                    isinstance(arg, ast.Call)
+                    and isinstance(arg.func, ast.Name)
+                    and arg.func.id in {"pow"}
+                ):
                     if arg.args and _ast_all_int_constants(arg.args):
                         return True
                 return False
@@ -230,17 +262,30 @@ def analyze_code(problem_text: str, code: str) -> GuardrailResult:
             # allow: x = 123; print(x)  (rare, but still trivial)
             is_trivial = False
         elif len(nontrivial) == 2:
-            if isinstance(nontrivial[0], ast.Assign) and isinstance(nontrivial[0].targets[0], ast.Name):
+            if isinstance(nontrivial[0], ast.Assign) and isinstance(
+                nontrivial[0].targets[0], ast.Name
+            ):
                 if _ast_is_int_constant(nontrivial[0].value):
-                    if isinstance(nontrivial[1], ast.Expr) and isinstance(nontrivial[1].value, ast.Call):
+                    if isinstance(nontrivial[1], ast.Expr) and isinstance(
+                        nontrivial[1].value, ast.Call
+                    ):
                         call = nontrivial[1].value
-                        if isinstance(call.func, ast.Name) and call.func.id == "print" and call.args:
-                            if isinstance(call.args[0], ast.Name) and call.args[0].id == nontrivial[0].targets[0].id:
+                        if (
+                            isinstance(call.func, ast.Name)
+                            and call.func.id == "print"
+                            and call.args
+                        ):
+                            if (
+                                isinstance(call.args[0], ast.Name)
+                                and call.args[0].id == nontrivial[0].targets[0].id
+                            ):
                                 is_trivial = True
 
         if is_trivial:
             flags.append("trivial_constant_print")
-            reasons.append("Code appears to only print a constant (no real computation/verification)")
+            reasons.append(
+                "Code appears to only print a constant (no real computation/verification)"
+            )
 
         # Guard: "literal math only" for long geometry/definition-heavy problems.
         # Example failure: a huge geometry + definition problem, but code does only
@@ -273,7 +318,9 @@ def analyze_code(problem_text: str, code: str) -> GuardrailResult:
             real_vars = {n for n in load_names if n not in allow}
 
             has_control_flow = any(
-                isinstance(node, (ast.For, ast.While, ast.If, ast.FunctionDef, ast.ClassDef))
+                isinstance(
+                    node, (ast.For, ast.While, ast.If, ast.FunctionDef, ast.ClassDef)
+                )
                 for node in ast.walk(tree)
             )
 
@@ -285,11 +332,17 @@ def analyze_code(problem_text: str, code: str) -> GuardrailResult:
 
         # Guard: assigning p,q to constants in alpha=p+sqrt(q)-type problems.
         p_l = p.lower()
-        if ("alpha" in p_l) and ("p" in p_l and "q" in p_l) and ("\\sqrt" in p or "sqrt" in p_l):
+        if (
+            ("alpha" in p_l)
+            and ("p" in p_l and "q" in p_l)
+            and ("\\sqrt" in p or "sqrt" in p_l)
+        ):
             assigned = _extract_assigned_int_constants(tree)
             if "p" in assigned and "q" in assigned:
                 flags.append("hardcoded_pq")
-                reasons.append("Detected p and q hardcoded to integer constants in code")
+                reasons.append(
+                    "Detected p and q hardcoded to integer constants in code"
+                )
 
     except Exception:
         # If parsing fails, don't add a guardrail (avoid side effects).
@@ -334,7 +387,12 @@ def should_reject_code_answer(
         corroborated = True
 
     # Only reject for strong code-level smells.
-    strong_code_smells = {"trivial_constant_print", "cyclic_wraparound", "hardcoded_pq", "literal_math_only"}
+    strong_code_smells = {
+        "trivial_constant_print",
+        "cyclic_wraparound",
+        "hardcoded_pq",
+        "literal_math_only",
+    }
     if any(f in strong_code_smells for f in flags) and not corroborated:
         return GuardrailResult(flags, reasons)
 

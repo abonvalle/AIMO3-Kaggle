@@ -38,11 +38,11 @@ class GGUFModelWrapper:
     """
     Wrapper for llama-cpp-python model to provide a consistent interface.
     """
-    
+
     def __init__(self, llm):
         self.llm = llm
         self.device = "mps"  # Metal on Mac
-    
+
     def generate(
         self,
         input_ids=None,
@@ -51,7 +51,7 @@ class GGUFModelWrapper:
         do_sample=False,
         pad_token_id=None,
         streamer=None,
-        **kwargs
+        **kwargs,
     ):
         """Generate is handled differently for GGUF - see solve_single_attempt."""
         # This is a placeholder - actual generation happens in solver
@@ -62,20 +62,20 @@ class GGUFTokenizerWrapper:
     """
     Wrapper for llama-cpp-python tokenizer to provide a consistent interface.
     """
-    
+
     def __init__(self, llm):
         self.llm = llm
         self.eos_token_id = llm.token_eos()
-    
+
     def __call__(self, text, return_tensors=None, **kwargs):
         """Tokenize text."""
-        tokens = self.llm.tokenize(text.encode('utf-8'))
+        tokens = self.llm.tokenize(text.encode("utf-8"))
         return {"input_ids": tokens}
-    
+
     def decode(self, tokens, skip_special_tokens=True):
         """Decode tokens to text."""
         if isinstance(tokens, list):
-            return self.llm.detokenize(tokens).decode('utf-8')
+            return self.llm.detokenize(tokens).decode("utf-8")
         return str(tokens)
 
 
@@ -112,9 +112,9 @@ def _load_gguf_model():
     from llama_cpp import Llama
     from huggingface_hub import hf_hub_download
     from src.config import MODEL_FILE
-    
+
     logger.info(f"Loading GGUF model: {MODEL_NAME}/{MODEL_FILE}")
-    
+
     # Download the GGUF file from HuggingFace
     model_path = hf_hub_download(
         repo_id=MODEL_NAME,
@@ -122,7 +122,7 @@ def _load_gguf_model():
         token=HF_TOKEN,
     )
     logger.info(f"Model downloaded to: {model_path}")
-    
+
     # Load with llama-cpp-python
     llm = Llama(
         model_path=model_path,
@@ -131,7 +131,7 @@ def _load_gguf_model():
         verbose=False,
     )
     logger.info("GGUF model loaded successfully")
-    
+
     return llm
 
 
@@ -139,14 +139,11 @@ def _load_transformers_model():
     """Load model using HuggingFace Transformers."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    
+
     logger.info(f"Loading Transformers model: {MODEL_NAME}")
-    
+
     tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_NAME,
-        use_fast=True,
-        trust_remote_code=True,
-        token=HF_TOKEN
+        MODEL_NAME, use_fast=True, trust_remote_code=True, token=HF_TOKEN
     )
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_NAME,
@@ -154,22 +151,22 @@ def _load_transformers_model():
         torch_dtype=torch.float16,
         low_cpu_mem_usage=True,
         trust_remote_code=True,
-        token=HF_TOKEN
+        token=HF_TOKEN,
     )
     logger.info("Transformers model loaded successfully")
-    
+
     return model, tokenizer
 
 
 def get_model_and_tokenizer() -> Tuple[Any, Any]:
     """
     Lazy-load the model and tokenizer on first use.
-    
+
     Returns:
         Tuple of (model, tokenizer) - type depends on backend
     """
     global _model, _tokenizer
-    
+
     if _model is None or _tokenizer is None:
         if MODEL_BACKEND == "remote":
             if not REMOTE_BASE_URL:
@@ -182,7 +179,7 @@ def get_model_and_tokenizer() -> Tuple[Any, Any]:
             _tokenizer = GGUFTokenizerWrapper(llm)
         else:
             _model, _tokenizer = _load_transformers_model()
-    
+
     return _model, _tokenizer
 
 
@@ -220,7 +217,11 @@ def generate_remote(
     if model.api_key:
         # Default matches OpenAI: Authorization: Bearer <key>
         # Some providers require X-API-Key or other header names.
-        headers[REMOTE_API_KEY_HEADER] = f"{REMOTE_API_KEY_PREFIX}{model.api_key}" if REMOTE_API_KEY_PREFIX is not None else model.api_key
+        headers[REMOTE_API_KEY_HEADER] = (
+            f"{REMOTE_API_KEY_PREFIX}{model.api_key}"
+            if REMOTE_API_KEY_PREFIX is not None
+            else model.api_key
+        )
 
     stop = stop or ["```output", "```\nOutput"]
 
@@ -258,16 +259,22 @@ def generate_remote(
             f"Remote inference HTTP {resp.status_code} from {url} (model={model.model}, prompt_chars={len(prompt)}, max_tokens={int(max_tokens)})"
         )
     if resp.status_code >= 400:
-        raise RuntimeError(f"Remote inference error {resp.status_code}: {resp.text[:500]}")
+        raise RuntimeError(
+            f"Remote inference error {resp.status_code}: {resp.text[:500]}"
+        )
 
     # Parse JSON and extract text in a robust way.
     try:
         data = resp.json()
     except Exception as e:
-        raise RuntimeError(f"Remote inference returned non-JSON body: {resp.text[:300]}") from e
+        raise RuntimeError(
+            f"Remote inference returned non-JSON body: {resp.text[:300]}"
+        ) from e
 
     if isinstance(data, dict) and data.get("error"):
-        raise RuntimeError(f"Remote inference returned error object: {str(data.get('error'))[:500]}")
+        raise RuntimeError(
+            f"Remote inference returned error object: {str(data.get('error'))[:500]}"
+        )
 
     choices = None
     if isinstance(data, dict):
@@ -326,24 +333,24 @@ def generate_gguf(
     prompt: str,
     max_tokens: int = MAX_NEW_TOKENS,
     temperature: float = 0.0,
-    stop: list = None,
+    stop: list | None = None,
 ) -> str:
     """
     Generate text using GGUF model.
-    
+
     Args:
         model: GGUFModelWrapper instance
         prompt: Input prompt
         max_tokens: Maximum tokens to generate
         temperature: Sampling temperature (0 = greedy)
         stop: Stop sequences
-        
+
     Returns:
         Generated text
     """
     if stop is None:
         stop = ["```output", "```\nOutput"]  # Stop before output blocks for TIR
-    
+
     output = model.llm(
         prompt,
         max_tokens=max_tokens,
@@ -351,5 +358,5 @@ def generate_gguf(
         stop=stop,
         echo=False,
     )
-    
+
     return output["choices"][0]["text"]

@@ -27,7 +27,7 @@ def save_thinking_trace(
 ) -> str:
     """
     Save the thinking trace for a problem to a JSON file.
-    
+
     Args:
         output_dir: Directory to save traces
         problem_id: Problem identifier
@@ -36,12 +36,12 @@ def save_thinking_trace(
         predicted_answer: The model's predicted answer
         all_metadata: List of metadata dicts from each attempt (includes generated_text)
         is_correct: Whether the prediction was correct
-        
+
     Returns:
         Path to the saved file
     """
     os.makedirs(output_dir, exist_ok=True)
-    
+
     # Create trace data structure
     trace_data = {
         "problem_id": problem_id,
@@ -54,7 +54,7 @@ def save_thinking_trace(
         "info_logs": info_logs or [],
         "run_metadata": run_metadata or {},
     }
-    
+
     # Add each attempt's trace
     for i, metadata in enumerate(all_metadata):
         attempt_data = {
@@ -71,15 +71,15 @@ def save_thinking_trace(
             "generated_text": metadata.get("generated_text", ""),
         }
         trace_data["attempts"].append(attempt_data)
-    
+
     # Save to file
     status = "correct" if is_correct else "wrong"
     filename = f"{problem_id}_{status}.json"
     filepath = os.path.join(output_dir, filename)
-    
+
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(trace_data, f, indent=2, ensure_ascii=False)
-    
+
     logger.debug(f"Saved trace to {filepath}")
     return filepath
 
@@ -88,12 +88,12 @@ def test_locally(
     num_samples: int = 5,
     val_size: float = 0.2,
     save_traces: bool = False,
-    traces_dir: str = None,
+    traces_dir: str | None = None,
     export_training_data: bool = True,
 ) -> None:
     """
     Test solution locally without sending to Kaggle.
-    
+
     Args:
         num_samples: Number of validation problems to test
         val_size: Validation split size (default: 0.2)
@@ -101,7 +101,7 @@ def test_locally(
         traces_dir: Directory to save traces (default: traces/<timestamp>)
     """
     logger.info("Starting local test mode")
-    
+
     # Set up traces directory if saving
     if save_traces:
         if traces_dir is None:
@@ -109,27 +109,27 @@ def test_locally(
             traces_dir = os.path.join("traces", timestamp)
         os.makedirs(traces_dir, exist_ok=True)
         logger.info(f"Saving thinking traces to: {traces_dir}")
-    
+
     # Load and split data
     train_df, val_df = split_train_validation("reference.csv", val_size=val_size)
-    
+
     # Test on sample of validation set
     test_set = val_df.head(num_samples)
-    
+
     correct = 0
     exported = 0
     exported_problem_ids: set[str] = set()
     total = len(test_set)
-    
+
     logger.info(f"Testing on {total} problems...")
-    
+
     for idx, (_, row) in enumerate(test_set.iterrows()):
         problem_id = row["id"]
         problem_text = row["problem"]
         expected_answer = int(row["answer"])
-        
+
         logger.info(f"Test {idx + 1}/{total}: Problem {problem_id}")
-        
+
         info_logs = None
         all_metadata = None
 
@@ -138,23 +138,28 @@ def test_locally(
             if save_traces:
                 # Capture INFO logs from all modules for inclusion in the per-problem trace.
                 with capture_log_records() as captured:
-                    predicted_answer, all_metadata = solve_math_problem_with_traces(problem_text)
+                    predicted_answer, all_metadata = solve_math_problem_with_traces(
+                        problem_text
+                    )
                 info_logs = captured
             else:
-                predicted_answer, all_metadata = solve_math_problem_with_traces(problem_text)
+                predicted_answer, all_metadata = solve_math_problem_with_traces(
+                    problem_text
+                )
         else:
             predicted_answer = solve_math_problem(problem_text)
-        
+
         is_correct = predicted_answer == expected_answer
         correct += is_correct
-        
+
         status = "✓ CORRECT" if is_correct else "✗ WRONG"
         logger.info(
             f"  {status} | Expected: {expected_answer}, Got: {predicted_answer}"
         )
-        
+
         # Save trace if enabled
         if save_traces and all_metadata:
+            assert traces_dir is not None
             save_thinking_trace(
                 output_dir=traces_dir,
                 problem_id=str(problem_id),
@@ -185,12 +190,12 @@ def test_locally(
                 if out_path:
                     exported += 1
                     exported_problem_ids.add(pid)
-    
+
     accuracy = (correct / total) * 100
-    logger.info(f"\n{'='*60}")
+    logger.info(f"\n{'=' * 60}")
     logger.info(f"Local Test Results: {correct}/{total} correct ({accuracy:.1f}%)")
     if export_training_data:
         logger.info(f"Training examples exported: {exported}")
     if save_traces:
         logger.info(f"Traces saved to: {traces_dir}")
-    logger.info(f"{'='*60}\n")
+    logger.info(f"{'=' * 60}\n")

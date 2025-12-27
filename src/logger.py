@@ -43,13 +43,19 @@ def configure_logging() -> None:
     existing = root.handlers[:] if root.handlers else []
 
     def _has_stream_handler() -> bool:
-        return any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in existing)
+        return any(
+            isinstance(h, logging.StreamHandler)
+            and not isinstance(h, logging.FileHandler)
+            for h in existing
+        )
 
     def _has_file_handler(target_path: str) -> bool:
         for h in existing:
             if isinstance(h, logging.FileHandler):
                 try:
-                    if os.path.abspath(getattr(h, "baseFilename", "")) == os.path.abspath(target_path):
+                    if os.path.abspath(
+                        getattr(h, "baseFilename", "")
+                    ) == os.path.abspath(target_path):
                         return True
                 except Exception:
                     continue
@@ -86,7 +92,9 @@ class _InMemoryLogHandler(logging.Handler):
 
         self.records.append(
             {
-                "ts": datetime.fromtimestamp(record.created).isoformat(timespec="seconds"),
+                "ts": datetime.fromtimestamp(record.created).isoformat(
+                    timespec="seconds"
+                ),
                 "level": record.levelname,
                 "logger": record.name,
                 "message": msg,
@@ -95,7 +103,9 @@ class _InMemoryLogHandler(logging.Handler):
 
 
 @contextmanager
-def capture_log_records(min_level: int = logging.INFO) -> Iterator[list[dict[str, Any]]]:
+def capture_log_records(
+    min_level: int = logging.INFO,
+) -> Iterator[list[dict[str, Any]]]:
     """Capture log records (INFO+ by default) across all modules during a block."""
     configure_logging()
     root = logging.getLogger()

@@ -15,7 +15,13 @@ from src.config import (
     CODE_MAX_RETRIES,
     ENABLE_CODE_RETRY,
 )
-from src.model import get_model_and_tokenizer, is_gguf_backend, is_remote_backend, generate_gguf, generate_remote
+from src.model import (
+    get_model_and_tokenizer,
+    is_gguf_backend,
+    is_remote_backend,
+    generate_gguf,
+    generate_remote,
+)
 from src.solver import (
     solve_math_problem,
     solve_single_attempt,
@@ -59,7 +65,7 @@ __all__ = [
     # Config
     "MODEL_NAME",
     "MODEL_BACKEND",
-    "MAX_NEW_TOKENS", 
+    "MAX_NEW_TOKENS",
     "DEFAULT_ANSWER",
     "NUM_ATTEMPTS",
     "TEMPERATURE",

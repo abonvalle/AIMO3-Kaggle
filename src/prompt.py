@@ -28,11 +28,19 @@ def _definition_guardrails(problem_text: str) -> str:
         or re.search(r"\bS_\s*\{?n\}?\b", p) is not None
         or re.search(r"\bS_n\b", p) is not None
     )
-    mentions_finite_support = ("finitely many" in p_l and "\\mathbb{z}" in p_l) or ("\\mathcal{f}" in p_l)
+    mentions_finite_support = ("finitely many" in p_l and "\\mathbb{z}" in p_l) or (
+        "\\mathcal{f}" in p_l
+    )
     mentions_star = "\\star" in p
-    mentions_mod = "mod" in p_l or "\\bmod" in p_l or "\\pmod" in p_l or "\\mathbb{z}/" in p_l
+    mentions_mod = (
+        "mod" in p_l or "\\bmod" in p_l or "\\pmod" in p_l or "\\mathbb{z}/" in p_l
+    )
 
-    if mentions_shift and (mentions_finite_support or mentions_star) and not mentions_mod:
+    if (
+        mentions_shift
+        and (mentions_finite_support or mentions_star)
+        and not mentions_mod
+    ):
         lines.extend(
             [
                 "Definition sanity check (important):",
@@ -45,7 +53,11 @@ def _definition_guardrails(problem_text: str) -> str:
         )
 
     # Guardrail: story problems with transfers (common equation-mistranslation failure mode).
-    if ("alice" in p_l and "bob" in p_l) and ("give" in p_l or "gives" in p_l) and ("sweets" in p_l):
+    if (
+        ("alice" in p_l and "bob" in p_l)
+        and ("give" in p_l or "gives" in p_l)
+        and ("sweets" in p_l)
+    ):
         lines.extend(
             [
                 "Translation check (important):",
@@ -104,7 +116,6 @@ The answer is \\boxed{2}.
 ---
 
 """,
-
     "algebra": """Example Problem:
 Find the sum of all real values of $x$ that satisfy $x^4 - 4x^3 - 8x^2 + 9x + 2 = 0$ given that two roots are integers.
 
@@ -140,7 +151,6 @@ The answer is \\boxed{4}.
 ---
 
 """,
-
     "combinatorics": """Example Problem:
 How many ways can you arrange the letters in "MISSISSIPPI"?
 
@@ -167,7 +177,6 @@ The answer is \\boxed{34650}.
 ---
 
 """,
-
     "geometry": """Example Problem:
 A right triangle has legs of length 3 and 4. Find the area of the inscribed circle.
 
@@ -201,7 +210,6 @@ The answer is \\boxed{1} (for the inradius, or π for the area).
 ---
 
 """,
-
     "sequence": """Example Problem:
 Find the 10th term of the Fibonacci sequence where F(1) = 1, F(2) = 1.
 
@@ -234,7 +242,6 @@ The answer is \\boxed{55}.
 ---
 
 """,
-
     "probability": """Example Problem:
 Two fair dice are rolled. What is the probability that the sum is 7? Express as a fraction p/q in lowest terms and give p + q.
 
@@ -268,7 +275,6 @@ The answer is \\boxed{7}.
 ---
 
 """,
-
     "general": """Example Problem:
 Find the smallest positive integer n such that n^2 + n + 41 is not prime.
 
@@ -322,15 +328,15 @@ Since 17 ≡ 2 (mod 5) and 2^4 ≡ 1 (mod 5), we have 17^100 ≡ 2^100 ≡ (2^4)
 def build_prompt(problem_latex: str) -> str:
     """
     Build an optimized prompt for math olympiad problems.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     return f"""You are an expert mathematician solving an olympiad-level mathematics problem.
 
 Problem:
@@ -351,15 +357,15 @@ Solution:"""
 def build_prompt_with_cot(problem_latex: str) -> str:
     """
     Build a prompt that encourages chain-of-thought reasoning.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     return f"""You are solving an International Mathematical Olympiad problem. Think step by step carefully.
 
 Problem:
@@ -371,26 +377,31 @@ Step 1: Understanding the problem
 """
 
 
-def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "general", use_few_shot: bool = True) -> str:
+def build_prompt_tir(
+    problem_latex: str,
+    hints: str = "",
+    problem_type: str = "general",
+    use_few_shot: bool = True,
+) -> str:
     """
     Build a prompt optimized for Tool-Integrated Reasoning (TIR) models like NuminaMath-TIR.
     This prompt encourages the model to use Python/SymPy for calculations.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         hints: Optional problem-specific hints
         problem_type: Problem classification for selecting appropriate few-shot example
         use_few_shot: Whether to include a few-shot example
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
 
     guardrails = _definition_guardrails(cleaned_problem)
-    
+
     hint_section = f"\n{hints}\n" if hints else ""
-    
+
     # Select appropriate few-shot example
     if use_few_shot:
         example = FEW_SHOT_EXAMPLES.get(problem_type, FEW_SHOT_EXAMPLES["general"])
@@ -403,9 +414,17 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
     # Optional retrieval from reference.csv for similar examples
     retrieval_section = ""
     try:
-        from src.config import ENABLE_REFERENCE_RETRIEVAL, RETRIEVAL_TOP_K, RETRIEVAL_INCLUDE_ANSWER
+        from src.config import (
+            ENABLE_REFERENCE_RETRIEVAL,
+            RETRIEVAL_TOP_K,
+            RETRIEVAL_INCLUDE_ANSWER,
+        )
+
         if ENABLE_REFERENCE_RETRIEVAL and RETRIEVAL_TOP_K > 0:
-            from src.retrieval import retrieve_similar_problems, format_retrieved_examples_for_prompt
+            from src.retrieval import (
+                retrieve_similar_problems,
+                format_retrieved_examples_for_prompt,
+            )
 
             examples = retrieve_similar_problems(cleaned_problem, k=RETRIEVAL_TOP_K)
             retrieval_section = format_retrieved_examples_for_prompt(
@@ -416,7 +435,7 @@ def build_prompt_tir(problem_latex: str, hints: str = "", problem_type: str = "g
     except Exception:
         # Retrieval is a best-effort augmentation; never fail solving because of it.
         retrieval_section = ""
-    
+
     extra_math_instruction = ""
     if "/" in cleaned_problem or "\\frac" in cleaned_problem:
         extra_math_instruction = "\nWhen using Python, prefer exact arithmetic (fractions.Fraction or sympy.Rational) instead of floats.\n"
@@ -445,17 +464,17 @@ Solution:"""
 def build_prompt_classified(problem_latex: str, problem_type: str, hints: str) -> str:
     """
     Build a prompt tailored to the classified problem type.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         problem_type: Classified problem type
         hints: Problem-specific hints
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     type_intros = {
         "number_theory": "This is a number theory problem. Focus on divisibility, primes, and modular arithmetic.",
         "algebra": "This is an algebra problem. Focus on equations, polynomials, and algebraic manipulation.",
@@ -465,9 +484,9 @@ def build_prompt_classified(problem_latex: str, problem_type: str, hints: str) -
         "probability": "This is a probability problem. Define the sample space clearly and count carefully.",
         "general": "Approach this problem systematically.",
     }
-    
+
     intro = type_intros.get(problem_type, type_intros["general"])
-    
+
     return f"""You are an expert mathematician. {intro}
 
 Problem:
@@ -488,33 +507,37 @@ def build_prompt_refinement(
     problem_latex: str,
     previous_answers: list[int],
     answer_distribution: dict,
-    hints: str = ""
+    hints: str = "",
 ) -> str:
     """
     Build a prompt for iterative refinement when previous attempts disagree.
     This prompt includes information about the disagreement to help the model reconsider.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         previous_answers: List of answers from previous attempts
         answer_distribution: Dict mapping answers to their counts
         hints: Optional problem-specific hints
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     # Format the distribution
     sorted_answers = sorted(answer_distribution.items(), key=lambda x: -x[1])
-    distribution_str = ", ".join([f"{ans}: {count} vote(s)" for ans, count in sorted_answers])
-    
+    distribution_str = ", ".join(
+        [f"{ans}: {count} vote(s)" for ans, count in sorted_answers]
+    )
+
     # Get the top candidates
     top_answers = [str(ans) for ans, _ in sorted_answers[:3]]
-    candidates_str = " or ".join(top_answers) if len(top_answers) > 1 else top_answers[0]
-    
+    candidates_str = (
+        " or ".join(top_answers) if len(top_answers) > 1 else top_answers[0]
+    )
+
     hint_section = f"\n{hints}\n" if hints else ""
-    
+
     return f"""Solve this math problem carefully. Previous solving attempts produced different answers, so please verify thoroughly.
 
 Problem:
@@ -564,7 +587,9 @@ def build_prompt_critique_refine(
         truncated_note = "(truncated to last 6000 chars)"
 
     sorted_answers = sorted(answer_distribution.items(), key=lambda x: -x[1])
-    distribution_str = ", ".join([f"{ans}: {count} vote(s)" for ans, count in sorted_answers])
+    distribution_str = ", ".join(
+        [f"{ans}: {count} vote(s)" for ans, count in sorted_answers]
+    )
 
     hint_section = f"\n{hints}\n" if hints else ""
 
@@ -599,26 +624,30 @@ def build_prompt_verification(
     problem_latex: str,
     proposed_answer: int,
     solution_summary: str = "",
-    hints: str = ""
+    hints: str = "",
 ) -> str:
     """
     Build a prompt for verifying a proposed answer.
     This acts as a second-pass verification to catch errors.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         proposed_answer: The answer to verify
         solution_summary: Optional summary of how the answer was obtained
         hints: Optional problem-specific hints
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     hint_section = f"\n{hints}\n" if hints else ""
-    solution_section = f"\nPrevious solution approach: {solution_summary}\n" if solution_summary else ""
-    
+    solution_section = (
+        f"\nPrevious solution approach: {solution_summary}\n"
+        if solution_summary
+        else ""
+    )
+
     return f"""Verify this proposed answer to the math problem. Be critical and check for errors.
 
 Problem:
@@ -645,16 +674,16 @@ def build_prompt_verification_simple(
 ) -> str:
     """
     Build a simpler verification prompt focused on substitution checking.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         proposed_answer: The answer to verify
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     return f"""Verify this answer by substitution and checking constraints.
 
 Problem:
@@ -678,63 +707,57 @@ def build_prompt_cot_verification(
     problem_latex: str,
     proposed_answer: int,
     solution_steps: str = "",
-    problem_type: str = "general"
+    problem_type: str = "general",
 ) -> str:
     """
     Build a Chain-of-Thought verification prompt that methodically checks each step.
     This is more thorough than simple verification and catches logical errors.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         proposed_answer: The answer to verify
         solution_steps: Optional summary of solution steps taken
         problem_type: Problem classification for type-specific verification
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     # Type-specific verification guidance
     type_checks = {
         "number_theory": """- Check divisibility claims with actual division
 - Verify modular arithmetic step by step
 - Confirm prime factorizations
 - Test edge cases (n=0, n=1, small primes)""",
-        
         "algebra": """- Verify each algebraic manipulation
 - Check that substitutions are valid
 - Confirm roots by plugging back into original equation
 - Verify domain restrictions are satisfied""",
-        
         "combinatorics": """- Verify counting doesn't double-count or miss cases
 - Check small cases by hand/enumeration
 - Confirm the formula matches computed small values
 - Verify boundary conditions""",
-        
         "geometry": """- Check coordinate calculations
 - Verify triangle inequalities hold
 - Confirm angle sums equal expected values
 - Test with specific numeric examples""",
-        
         "sequence": """- Verify recurrence relation with first few terms
 - Check closed-form formula against computed terms
 - Confirm boundary/initial conditions
 - Test convergence if applicable""",
-        
         "probability": """- Verify probabilities sum to 1
 - Check that 0 ≤ probability ≤ 1
 - Confirm sample space is correctly defined
 - Test independence assumptions""",
-        
         "general": """- Check each logical step follows from previous
 - Verify all calculations numerically
 - Confirm answer satisfies all constraints
-- Test with specific examples"""
+- Test with specific examples""",
     }
-    
+
     verification_guide = type_checks.get(problem_type, type_checks["general"])
-    
+
     solution_section = ""
     if solution_steps:
         solution_section = f"""
@@ -742,7 +765,7 @@ Previous solution approach:
 {solution_steps}
 
 """
-    
+
     return f"""You are a mathematical proof verifier. Your job is to carefully check if the proposed answer is correct using chain-of-thought reasoning.
 
 Problem:
@@ -786,31 +809,28 @@ Chain-of-Thought Verification:"""
 
 
 def build_prompt_self_consistency_check(
-    problem_latex: str,
-    candidate_answers: list[int],
-    answer_counts: dict
+    problem_latex: str, candidate_answers: list[int], answer_counts: dict
 ) -> str:
     """
     Build a prompt to resolve disagreement between multiple candidate answers.
     Uses the model to reason about which answer is most likely correct.
-    
+
     Args:
         problem_latex: Problem statement in LaTeX format
         candidate_answers: List of unique candidate answers
         answer_counts: Dict mapping answers to their vote counts
-        
+
     Returns:
         Formatted prompt string
     """
     cleaned_problem = clean_latex(problem_latex)
-    
+
     # Format candidates with vote counts
     sorted_candidates = sorted(answer_counts.items(), key=lambda x: -x[1])
-    candidates_str = "\n".join([
-        f"  - Answer {ans}: {count} vote(s)" 
-        for ans, count in sorted_candidates
-    ])
-    
+    candidates_str = "\n".join(
+        [f"  - Answer {ans}: {count} vote(s)" for ans, count in sorted_candidates]
+    )
+
     return f"""Multiple solution attempts produced different answers. Determine which is correct.
 
 Problem:

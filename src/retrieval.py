@@ -12,7 +12,7 @@ Design goals:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import hashlib
 from pathlib import Path
@@ -24,6 +24,11 @@ from src.logger import get_logger
 logger = get_logger(__name__)
 
 
+if TYPE_CHECKING:
+    from scipy.sparse import spmatrix
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+
 @dataclass(frozen=True)
 class RetrievedExample:
     problem_id: str
@@ -32,8 +37,8 @@ class RetrievedExample:
     score: float
 
 
-_tfidf_vectorizer = None
-_tfidf_matrix = None
+_tfidf_vectorizer: Optional[TfidfVectorizer] = None
+_tfidf_matrix: Optional[spmatrix] = None
 _reference_df: Optional[pd.DataFrame] = None
 _reference_path: Optional[str] = None
 
@@ -69,7 +74,11 @@ def _load_reference_df(reference_csv_path: str) -> pd.DataFrame:
 def _ensure_tfidf_index(reference_csv_path: str) -> None:
     global _tfidf_vectorizer, _tfidf_matrix, _reference_df, _reference_path
 
-    if _reference_df is not None and _reference_path == reference_csv_path and _tfidf_matrix is not None:
+    if (
+        _reference_df is not None
+        and _reference_path == reference_csv_path
+        and _tfidf_matrix is not None
+    ):
         return
 
     cache_dir = Path(".cache") / "retrieval"
@@ -141,9 +150,11 @@ def retrieve_similar_problems(
 
     query_vec = _tfidf_vectorizer.transform([query_problem])
 
-    # cosine similarity because tf-idf vectors are L2-normalized by default
-    # sim = (A * B^T)
-    sims = (_tfidf_matrix @ query_vec.T).toarray().ravel()
+    # Cosine similarity because TF-IDF vectors are L2-normalized by default.
+    # Using sklearn's helper avoids sparse transpose/matmul typing issues.
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    sims = cosine_similarity(_tfidf_matrix, query_vec).ravel()
 
     # Rank high-to-low
     ranked_idx = sims.argsort()[::-1]

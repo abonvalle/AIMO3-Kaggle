@@ -117,7 +117,9 @@ def load_attempt_rows_from_logs(logs_dir: str) -> list[AttemptRow]:
     return rows
 
 
-def fit_logistic_regression(rows: list[AttemptRow], l2: float = 1.0, iters: int = 400) -> dict[str, float]:
+def fit_logistic_regression(
+    rows: list[AttemptRow], l2: float = 1.0, iters: int = 400
+) -> dict[str, float]:
     """Fit a tiny logistic regression (batch GD) to predict attempt correctness.
 
     This is intentionally dependency-light (no sklearn) and stable enough for offline calibration.
@@ -125,7 +127,10 @@ def fit_logistic_regression(rows: list[AttemptRow], l2: float = 1.0, iters: int 
     if not rows:
         raise ValueError("No rows to fit")
 
-    X = np.array([[r.features.get(f, 0.0) for f in FEATURE_ORDER] for r in rows], dtype=np.float64)
+    X = np.array(
+        [[r.features.get(f, 0.0) for f in FEATURE_ORDER] for r in rows],
+        dtype=np.float64,
+    )
     y = np.array([1.0 if r.is_correct else 0.0 for r in rows], dtype=np.float64)
 
     # Standardize continuous-ish features a bit (temperature, code_turns)
@@ -153,7 +158,7 @@ def fit_logistic_regression(rows: list[AttemptRow], l2: float = 1.0, iters: int 
         w -= lr * grad
         if (t + 1) % 100 == 0:
             loss = -np.mean(y * np.log(p + 1e-9) + (1 - y) * np.log(1 - p + 1e-9))
-            logger.info(f"iter {t+1}/{iters} loss={loss:.4f}")
+            logger.info(f"iter {t + 1}/{iters} loss={loss:.4f}")
 
     weights = {f: float(wi) for f, wi in zip(FEATURE_ORDER, w)}
     return weights
@@ -161,7 +166,9 @@ def fit_logistic_regression(rows: list[AttemptRow], l2: float = 1.0, iters: int 
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--logs_dir", default="logs", help="Directory with saved traces JSON")
+    ap.add_argument(
+        "--logs_dir", default="logs", help="Directory with saved traces JSON"
+    )
     ap.add_argument("--out", default="learned_weights.json", help="Output JSON path")
     ap.add_argument("--l2", type=float, default=1.0, help="L2 regularization")
     ap.add_argument("--iters", type=int, default=400, help="Training iterations")
@@ -169,7 +176,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     rows = load_attempt_rows_from_logs(args.logs_dir)
     if not rows:
-        logger.error("No training rows found; run local evaluation with save_traces=True")
+        logger.error(
+            "No training rows found; run local evaluation with save_traces=True"
+        )
         return 2
 
     weights = fit_logistic_regression(rows, l2=args.l2, iters=args.iters)

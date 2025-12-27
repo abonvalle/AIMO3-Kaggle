@@ -8,10 +8,10 @@ import re
 def clean_latex(text: str) -> str:
     """
     Clean and normalize LaTeX formatted mathematical expressions.
-    
+
     Args:
         text: Raw LaTeX string
-        
+
     Returns:
         Cleaned LaTeX string
     """
@@ -27,10 +27,7 @@ def clean_latex(text: str) -> str:
 
     # Normalize equation environments to $$
     text = re.sub(
-        r"\\begin\{equation\*?\}(.*?)\\end\{equation\*?\}",
-        r"$$\1$$",
-        text,
-        flags=re.S
+        r"\\begin\{equation\*?\}(.*?)\\end\{equation\*?\}", r"$$\1$$", text, flags=re.S
     )
 
     # Collapse excessive whitespace
