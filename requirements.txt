@@ -1,19 +1,16 @@
-numpy==2.0.2
-torch==2.8.0
-vllm==0.10.2
+# Dependencies of the forked baseline notebook (`aimo3_solution.ipynb`).
+#
+# On Kaggle these are installed from the offline `wheels.tar.gz` archive attached
+# as a dataset (see section 1 of the notebook); that archive is authoritative and
+# its vLLM build is the one pinned below. Installing this file locally is only
+# useful if you have a CUDA GPU with enough VRAM to serve gpt-oss-120b (an 80 GB
+# H100 was used for the submission).
+vllm==0.11.2
+openai
+openai-harmony
+jupyter_client
 pandas
 polars
+numpy
 sympy
-scikit-learn
-matplotlib
-jupyter
-requests
 transformers
-grpcio
-grpcio-tools
-accelerate
-huggingface_hub
-hf_xet
-python-dotenv
-llama-cpp-python
-sentence-transformers

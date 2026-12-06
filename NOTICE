@@ -1,0 +1,17 @@
+This repository contains an unmodified copy of a notebook derived from the
+following Apache-2.0 licensed works:
+
+  AIMO 3 | GPT-OSS-120B (with tools)
+  Author: Andreas Bisiadis
+  https://www.kaggle.com/code/andreasbis/aimo-3-gpt-oss-120b-with-tools
+
+  [43/50] AIMO 3: gpt-oss-120b weighted entropy
+  Author: parthenos (nihilisticneuralnet)
+  https://www.kaggle.com/code/nihilisticneuralnet/43-50-aimo-3-gpt-oss-120b-weighted-entropy
+
+The file aimo3_solution.ipynb is an unmodified copy of the second notebook and
+remains licensed under the Apache License, Version 2.0. A copy of that license
+is provided in LICENSES/Apache-2.0.txt.
+
+The original code in legacy/ and the README are licensed under the MIT License;
+see LICENSE.

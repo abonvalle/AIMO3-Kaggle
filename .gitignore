@@ -37,7 +37,6 @@ wheels/
 
 # Jupyter Notebook
 .ipynb_checkpoints/
-*.ipynb
 
 # pytest
 .pytest_cache/
@@ -46,9 +45,9 @@ htmlcov/
 
 # Data & Submissions
 *.csv
-!reference.csv
-!test.csv
-!sample_submission.csv
+!data/reference.csv
+!data/test.csv
+!data/sample_submission.csv
 
 # OS
 .DS_Store
@@ -56,7 +55,8 @@ Thumbs.db
 
 # Project specific
 *.pdf
-!AIMO3_Reference_Problems.pdf
+!docs/AIMO3_Reference_Problems.pdf
 .cache/
 *.log
 logs/
+vllm_server.log
